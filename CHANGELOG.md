@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.2 — 2026-12-27
+
+- **One `/` menu for a group with topics**: send `/menu` once, and one bot keeps
+  it for all. A command is answered by the hosts of the topic it is sent in, also
+  when Telegram adds the name of another bot.
+- The pinned panel of 1.4.1 is gone; the bots delete it themselves.
+
 ## 1.4.1 — 2026-12-27
 
 - **A pinned panel in every topic**: status, graph, top, logs, history and

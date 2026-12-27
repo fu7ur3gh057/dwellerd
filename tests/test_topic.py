@@ -201,9 +201,21 @@ async def test_a_bare_command_is_for_the_hosts_of_its_topic(bot):
     assert len(sent) == 1
 
 
-async def test_by_name_a_bot_can_be_asked_from_anywhere(bot):
-    await bot.handle_update(in_topic("/help@dweller_bot", 13))
+async def test_the_topic_decides_and_not_the_name(bot):
+    # Picked from the menu, a command carries the name of the bot that keeps it.
+    sent = bot.notifier.texts
+    for update in (in_topic("/help@dweller_bot", 13), say("/help@dweller_bot")):
+        await bot.handle_update(update)
+    assert sent == []
     await bot.handle_update(in_topic("/help@other_bot", 12))
+    assert len(sent) == 1
+
+
+async def test_without_a_topic_the_name_still_counts(bot):
+    bot.topic = 0
+    await bot.handle_update(in_topic("/help@other_bot", 12))
+    assert bot.notifier.texts == []
+    await bot.handle_update(in_topic("/help@dweller_bot", 13))
     assert len(bot.notifier.texts) == 1
 
 
@@ -285,38 +297,26 @@ def test_the_wizard_takes_a_link(monkeypatch, api):
     assert cfg.telegram.topic == 12 and cfg.telegram.chat_id == GROUP
 
 
-# ── the panel ────────────────────────────────────────────────────────────
+# ── the menu ─────────────────────────────────────────────────────────────
 
 
-class PanelApi(FakeApi):
-    """Keeps the messages of the group like Telegram does."""
+class GroupApi(FakeApi):
+    """One bot of a group: keeps its command list like Telegram does."""
 
-    def __init__(self, script=None):
+    def __init__(self, name="Dweller_Bot", script=None):
         super().__init__(script)
-        self.messages, self.pinned, self.next = {}, [], 100
-        self.may_pin, self.down, self.markups = True, False, []
+        self.me = (200, {"ok": True, "result": {"username": name}})
+        self.menu, self.answers, self.markups = ["old"], {}, []
 
     async def api_call(self, method, payload, *, timeout=15, client=None):
-        if method in ("getUpdates", "getMe", "answerCallbackQuery", "sendChatAction"):
-            return await super().api_call(method, payload, client=client)
-        self.calls.append((method, payload))
-        if self.down:
-            return 0, {}
-        if method == "sendMessage":
-            self.next += 1
-            self.messages[self.next] = payload
-            return 200, {"ok": True, "result": {"message_id": self.next}}
-        if method == "editMessageText":
-            if payload["message_id"] not in self.messages:
-                return 400, {"description": "Bad Request: message to edit not found"}
-            return 400, {"description": "Bad Request: message is not modified: ..."}
-        if method == "deleteMessage":
-            self.messages.pop(payload["message_id"], None)
-        if method == "pinChatMessage":
-            if not self.may_pin:
-                return 400, {"description": "not enough rights"}
-            self.pinned.append(payload["message_id"])
-        return 200, {"ok": True}
+        if method in self.answers:
+            self.calls.append((method, payload))
+            return self.answers[method], {}
+        if method == "setMyCommands":
+            self.menu = [c["command"] for c in payload["commands"]]
+        elif method == "deleteMyCommands":
+            self.menu = []
+        return await super().api_call(method, payload, client=client)
 
     async def send_text(self, text, silent=False, reply_markup=None, keep=True):
         self.texts.append(text)
@@ -324,146 +324,158 @@ class PanelApi(FakeApi):
 
 
 @pytest.fixture
-def panel(tmp_path):
+def make(tmp_path):
     from dwellerd.info import HostInfo
-    s = Storage(tmp_path / "p.sqlite")
-    s.connect()
+    stores = {}
 
-    def make(topic=12, api=None, **raw):
-        cfg = parse({"hostname": "box<1>", "telegram": {"lang": "ru"}, **raw})
-        return Bot(api or PanelApi(), s, chat_id=CHAT, topic=topic, lang="ru",
-                   info=HostInfo(cfg, s, []))
+    def make(name="a_bot", topic=12, chat=CHAT, api=None, **raw):
+        """The same name again is the same host after a restart."""
+        if name not in stores:
+            stores[name] = Storage(tmp_path / f"{name}.sqlite")
+            stores[name].connect()
+        cfg = parse({"hostname": f"{name}<1>", "telegram": {"lang": "ru"}, **raw})
+        return Bot(api or GroupApi(name), stores[name], chat_id=chat, topic=topic, lang="ru",
+                   info=HostInfo(cfg, stores[name], []))
     yield make
-    s.close()
+    for s in stores.values():
+        s.close()
 
 
-async def test_the_panel_is_made_once_and_survives_restarts(panel):
-    bot = panel()
-    api = bot.notifier
-    await bot._ensure_panel()
-    ((number, message),) = api.messages.items()
-    assert message["message_thread_id"] == 12 and message["disable_notification"]
-    assert "box&lt;1&gt;" in message["text"] and api.pinned == [number]
-    rows = message["reply_markup"]["inline_keyboard"]
-    assert [[b["callback_data"] for b in row] for row in rows] == [
-        ["p:status", "p:graph", "p:top"], ["p:logs", "p:history", "p:check"]]
-    for _ in range(3):
-        await panel(api=api)._ensure_panel()
-    assert list(api.messages) == [number] and api.pinned == [number]
+async def everyone(bots, update):
+    for b in bots:
+        await b.handle_update(update)
 
 
-async def test_a_deleted_panel_comes_back_but_an_outage_makes_no_second_one(panel):
-    api = PanelApi()
-    await panel(api=api)._ensure_panel()
-    api.down = True
-    await panel(api=api)._ensure_panel()
-    api.down = False
-    assert len(api.messages) == 1
-    api.messages.clear()
-    await panel(api=api)._ensure_panel()
-    assert len(api.messages) == 1
+async def test_menu_leaves_one_list_and_every_topic_its_own_answers(make):
+    a, b, c = bots = [make("a_bot", 12), make("b_bot", 13), make("c_bot", 14)]
+    await everyone(bots, in_topic("/menu", 13))
+    assert [bool(x.notifier.menu) for x in bots] == [False, True, False]
+    assert "status" in b.notifier.menu and "graph" in b.notifier.menu
+    assert [len(x.notifier.texts) for x in bots] == [0, 1, 0] and "@b_bot" in b.notifier.texts[0]
+    # What Telegram sends when /status is picked from that menu in topic 12.
+    await everyone(bots, in_topic("/status@b_bot", 12))
+    assert [len(x.notifier.texts) for x in bots] == [1, 1, 0]
+    assert "a_bot&lt;1&gt;" in a.notifier.texts[0]
 
 
-async def test_the_panel_moves_with_the_host(panel):
-    api = PanelApi()
-    await panel(api=api)._ensure_panel()
-    await panel(topic=15, api=api)._ensure_panel()
-    ((_, message),) = api.messages.items()
-    assert message["message_thread_id"] == 15
+async def test_the_menu_moves_and_is_remembered(make):
+    bots = [make("a_bot", 12), make("b_bot", 13)]
+    await everyone(bots, in_topic("/menu", 12))
+    await everyone(bots, in_topic("/menu", 13))
+    await everyone(bots, in_topic("/menu", 13))         # twice changes nothing
+    again = [make("a_bot", 12), make("b_bot", 13)]
+    for b in again:
+        await b._register_commands()
+    assert [bool(b.notifier.menu) for b in again] == [False, True]
 
 
-async def test_pinning_is_tried_again_once_it_is_allowed(panel):
-    api = PanelApi()
-    api.may_pin = False
-    await panel(api=api)._ensure_panel()
-    api.may_pin = True
-    await panel(api=api)._ensure_panel()
-    assert len(api.messages) == 1 and api.pinned == list(api.messages)
+async def test_by_name_when_a_topic_has_several_hosts(make):
+    bots = [make("a_bot", 12), make("b_bot", 12), make("c_bot", 13)]
+    await everyone(bots, in_topic("/menu", 12))
+    assert [bool(b.notifier.menu) for b in bots] == [True, True, False]
+    await everyone(bots, in_topic("/menu@B_bot", 12))
+    assert [bool(b.notifier.menu) for b in bots] == [False, True, False]
 
 
-async def test_outside_topics_there_is_a_menu_and_no_panel(panel):
-    bot = panel(topic=0)
-    await bot._ensure_panel()
-    await bot._register_commands(None)
-    assert bot.notifier.messages == {} and bot.notifier.methods("setMyCommands")
-    await bot.handle_update(say("/panel"))              # unless asked for
-    assert len(bot.notifier.messages) == 1
+async def test_who_has_a_menu_before_anybody_asked(make):
+    for topic, has in ((12, False), (0, True)):
+        b = make(topic=topic)
+        await b._register_commands()
+        assert bool(b.notifier.menu) is has
 
 
-async def test_in_a_topic_the_menu_goes_and_panel_makes_a_new_one(panel):
-    bot = panel()
-    await bot._register_commands(None)
-    assert bot.notifier.methods("deleteMyCommands") and not bot.notifier.methods("setMyCommands")
-    await bot._ensure_panel()
-    (old,) = bot.notifier.messages
-    await bot.handle_update(in_topic("/panel", 12))
-    (new,) = bot.notifier.messages
-    assert new != old
+async def test_a_bot_without_a_topic_gives_way_but_only_in_that_group(make):
+    b = make(topic=0)
+    await b.handle_update(in_topic("/menu", 13))
+    assert b.notifier.menu == []
+    moved = make(topic=0, chat="555")
+    await moved._register_commands()
+    assert moved.notifier.menu
 
 
-async def test_a_broken_record_or_api_never_stops_the_bot(panel, monkeypatch):
-    for broken in ("not json", "{}", '{"chat": "100", "topic": 12}'):
-        bot = panel()
-        bot.storage.set_meta(panel=broken)
-        await bot._ensure_panel()
+async def test_menu_is_not_for_strangers(make):
+    b = make()
+    b.admins = {"1"}
+    update = in_topic("/menu", 12)
+    update["message"]["from"] = {"id": 2}
+    await b.handle_update(update)
+    update = in_topic("/menu", 12)
+    update["message"]["chat"]["id"] = 999
+    await b.handle_update(update)
+    assert b.notifier.calls == [] and b.storage.get_meta("menu") is None
 
-    async def boom(*a, **k):
-        raise RuntimeError
-    bot = panel()
-    monkeypatch.setattr(bot.notifier, "api_call", boom)
-    await bot._ensure_panel()
+
+async def test_menu_when_telegram_does_not_answer(make):
+    b = make()
+    b.notifier.answers = {"setMyCommands": 0}
+    await b.handle_update(in_topic("/menu", 12))
+    assert "Не получилось" in b.notifier.texts[0]
+    after = make()                                      # the next start puts it right
+    await after._register_commands()
+    assert after.notifier.menu
+    after.notifier.me = (0, {})
+    await after.handle_update(in_topic("/menu@a_bot", 12))
+    assert after.notifier.menu                          # who that is, is not known
 
 
-async def test_polling_starts_with_the_panel(panel):
+# ── the panel of 1.4.1 goes ──────────────────────────────────────────────
+
+PANEL = json.dumps({"chat": CHAT, "topic": 12, "id": 77, "pinned": True})
+
+
+async def run_a_moment(bot):
     import asyncio
-    bot = panel(api=PanelApi([(200, {"ok": True, "result": []})]))
     task = asyncio.create_task(bot.run())
-    for _ in range(200):
-        await asyncio.sleep(0.01)
-        if bot.notifier.pinned:
-            break
+    await asyncio.sleep(0.2)
+    assert not task.done()
     task.cancel()
-    assert len(bot.notifier.messages) == 1 and bot.notifier.pinned
 
 
-async def test_panel_buttons_answer(panel):
-    bot = panel()
-    for name in ("status", "history", "check"):
-        await bot.handle_update(press(f"p:{name}"))
-    assert len(bot.notifier.texts) == 3 and all("box&lt;1&gt;" in t for t in bot.notifier.texts)
+@pytest.mark.parametrize("answers, unpinned, left", [
+    ({}, 0, ""), ({"deleteMessage": 400}, 1, ""),
+    ({"deleteMessage": 0}, 0, PANEL), ({"deleteMessage": 400, "unpinChatMessage": 429}, 1, PANEL)])
+async def test_the_old_panel_is_taken_away_at_the_start(make, answers, unpinned, left):
+    b = make(api=GroupApi(script=[(200, {"ok": True, "result": []})]))
+    b.notifier.answers = answers
+    b.storage.set_meta(panel=PANEL)
+    await run_a_moment(b)
+    assert b.notifier.methods("deleteMessage") == [{"chat_id": CHAT, "message_id": 77}]
+    assert len(b.notifier.methods("unpinChatMessage")) == unpinned
+    assert b.storage.get_meta("panel") == left
 
 
-@pytest.mark.parametrize("data", ["p:", "p:recheck", "p:mute", "p:__init__", "p:status:x"])
-async def test_forged_panel_buttons_do_nothing(panel, data):
-    bot = panel()
-    await bot.handle_update(press(data))
-    assert bot.notifier.texts == []
+@pytest.mark.parametrize("record", [None, "", "not json", "[]", "{}"])
+async def test_without_a_panel_nothing_is_deleted(make, record):
+    b = make(api=GroupApi(script=[(200, {"ok": True, "result": []})]))
+    if record is not None:
+        b.storage.set_meta(panel=record)
+    await run_a_moment(b)
+    assert b.notifier.methods("deleteMessage") == []
 
 
-async def test_strangers_cannot_use_the_panel(panel):
-    bot = panel()
-    bot.admins = {"1"}
-    await bot.handle_update(press("p:status", user=2))
-    assert bot.notifier.texts == []
+async def test_a_button_of_the_old_panel_does_nothing(make):
+    b = make()
+    await b.handle_update(press("p:status"))
+    assert b.notifier.texts == []
 
 
-async def test_logs_are_picked_with_buttons(panel, tmp_path):
+# ── /logs without a name ─────────────────────────────────────────────────
+
+
+async def test_logs_are_picked_with_buttons(make, tmp_path):
     path = tmp_path / "app.log"
     path.write_text("ERROR boom password=hunter2\n")
     sources = [{"type": "file", "name": n, "path": str(path)} for n in ("web", "api", "n" * 90)]
-    bot = panel(logs={"sources": sources})
-    api = bot.notifier
-    await bot.handle_update(press("p:logs"))
-    await bot.handle_update(in_topic("/logs", 12))
-    rows = api.markups[0]["inline_keyboard"]
-    assert rows == api.markups[1]["inline_keyboard"] and [len(r) for r in rows] == [2, 1]
-    assert rows[0][0]["text"] == "api"
-    assert all(len(b["callback_data"]) <= 64 for r in rows for b in r)
-    await bot.handle_update(press(rows[0][0]["callback_data"]))
-    assert "boom" in api.texts[-1] and "hunter2" not in api.texts[-1]
+    b = make(logs={"sources": sources})
+    await b.handle_update(in_topic("/logs", 12))
+    rows = b.notifier.markups[0]["inline_keyboard"]
+    assert [len(r) for r in rows] == [2, 1] and rows[0][0]["text"] == "api"
+    assert all(len(x["callback_data"]) <= 64 for r in rows for x in r)
+    await b.handle_update(press(rows[0][0]["callback_data"]))
+    assert "boom" in b.notifier.texts[-1] and "hunter2" not in b.notifier.texts[-1]
 
 
-async def test_no_logs_to_pick_from(panel):
-    bot = panel()
-    await bot.handle_update(press("p:logs"))
-    assert "Нет ни источников логов" in bot.notifier.texts[0]
+async def test_no_logs_to_pick_from(make):
+    b = make()
+    await b.handle_update(in_topic("/logs", 12))
+    assert "Нет ни источников логов" in b.notifier.texts[0]

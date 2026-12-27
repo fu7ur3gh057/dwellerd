@@ -234,13 +234,16 @@ It sends a test message there and only then changes `chat_id` and `topic` in the
 config and reloads the service. A plain chat id works too. The wizard accepts
 the same link.
 
-In a topic every bot pins a panel with buttons: status, graph, top, logs,
-history, check. They are about that host only. The `/` menu is taken away there,
-because Telegram would list the commands of every bot in the group in every
-topic. The bots need the right to pin messages. `/panel` makes a new panel.
+4. Send `/menu` in any topic. The bot of that topic then keeps the `/` menu of the
+   group and the others clear theirs, so every command is listed once. With
+   several hosts in the topic name one: `/menu@that_bot`.
 
-A typed bare `/status` is answered by the hosts of the topic it is written in,
-`/status@that_bot` by one host. If a topic is deleted, messages go to the group
+A command is answered by the hosts of the topic it is sent in, whatever bot name
+Telegram adds to it. Nothing depends on the host that keeps the menu: Telegram
+stores the list, and each bot decides for itself. All bots have to be admins, or
+they do not see commands that carry the name of another bot.
+
+If a topic is deleted, messages go to the group
 itself. Everybody in a group can read all of its topics: Telegram has no
 access rules for them.
 

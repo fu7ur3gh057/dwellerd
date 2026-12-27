@@ -13,7 +13,7 @@ What it can do — and, deliberately, nothing more:
                  📜 Logs           on containers, services and new errors
                  🔄 Check now      on alerts from a check
     /status /top /logs /history /check /graph    look at the host (see info.py)
-    a pinned panel with the same as buttons, in a topic of a group
+    /menu                 in a group with topics: this bot keeps the `/` menu
     /mute 2h [pattern]    silence alerts for a while; alone, list the mutes
     /unmute [pattern]     lift one mute, or all
     /help
@@ -49,16 +49,14 @@ _MAX_BACKOFF = 60.0
 _CONFLICT_DELAY = 60.0
 _LOOK = ("status", "top", "logs", "history", "graph", "check")      # answered by HostInfo
 
-# The panel, row by row.
-_PANEL = (("status", "graph", "top"), ("logs", "history", "check"))
 _MAX_LOG_BUTTONS = 40
 
 _TEXT = {
     "en": {
-        "panel": "🖥 <b>{host}</b>\nThese buttons are about this host only.",
-        "p_status": "📊 Status", "p_graph": "📈 Graph", "p_top": "🔝 Top",
-        "p_logs": "📜 Logs", "p_history": "🕓 History", "p_check": "🩺 Check",
         "logs_pick": "📜 <b>{host}</b>\nWhose logs?",
+        "menu_on": "✅ The <code>/</code> menu of this group is kept by @{bot} now. "
+                   "A command is answered by the hosts of the topic it is sent in.\n"
+                   "If several bots replied, send <code>/menu@{bot}</code>.",
         "denied": "Not allowed",
         "expired": "This button has expired",
         "looking": "Looking…",
@@ -90,6 +88,7 @@ _TEXT = {
                 "/check — run every check now\n"
                 "/mute <code>2h [pattern]</code> — silence alerts; alone, list the mutes\n"
                 "/unmute <code>[pattern]</code> — lift a mute\n"
+                "/menu — in a group with topics: one <code>/</code> menu for all bots\n"
                 "/help — this message",
         "bad_duration": "Cannot read <code>{text}</code> as a duration — use 30m, 2h, 1d or 1h30m.",
         "failed": "That did not work, see the service log.",
@@ -104,10 +103,10 @@ _TEXT = {
         "cmd_help": "What I can do",
     },
     "ru": {
-        "panel": "🖥 <b>{host}</b>\nЭти кнопки только про этот хост.",
-        "p_status": "📊 Статус", "p_graph": "📈 График", "p_top": "🔝 Топ",
-        "p_logs": "📜 Логи", "p_history": "🕓 История", "p_check": "🩺 Проверить",
         "logs_pick": "📜 <b>{host}</b>\nЧьи логи?",
+        "menu_on": "✅ Меню <code>/</code> в этой группе теперь держит @{bot}. "
+                   "На команду отвечают хосты того топика, где она отправлена.\n"
+                   "Если ответило несколько ботов, отправь <code>/menu@{bot}</code>.",
         "denied": "Нет доступа",
         "expired": "Эта кнопка устарела",
         "looking": "Смотрю…",
@@ -139,6 +138,7 @@ _TEXT = {
                 "/check — запустить все проверки сейчас\n"
                 "/mute <code>2h [шаблон]</code> — заглушить алерты; без параметров — список\n"
                 "/unmute <code>[шаблон]</code> — снять заглушку\n"
+                "/menu — в группе с топиками: одно меню <code>/</code> на всех ботов\n"
                 "/help — эта справка",
         "bad_duration": "Не понимаю <code>{text}</code> как длительность — "
                         "используйте 30m, 2h, 1d или 1h30m.",
@@ -209,7 +209,7 @@ class Bot:
                             offset = last[-1]["update_id"] + 1
                         synced, backoff = True, 1.0
                         log.info("telegram buttons and commands are on")
-                        await self._ensure_panel(client)
+                        await self._remove_panel(client)
                         continue
                 else:
                     payload = {
@@ -247,84 +247,60 @@ class Bot:
                     backoff = min(backoff * 2, _MAX_BACKOFF)
                 await asyncio.sleep(delay)
 
-    async def _register_commands(self, client) -> None:
-        """Fill in Telegram's `/` menu. Cosmetic, so failures are ignored.
-
-        Not in a topic: the menu would list the commands of every bot in the
-        group, whatever the topic. The panel stands in for it there."""
-        if self.topic and self.info is not None:
-            await self.notifier.api_call("deleteMyCommands", {}, client=client)
-            return
+    async def _register_commands(self, client=None) -> bool:
+        """Fill in Telegram's `/` menu, or clear it. Telegram keeps the list
+        itself, so it stays while this host is down."""
+        if not await self._has_menu():
+            status, _ = await self.notifier.api_call("deleteMyCommands", {}, client=client)
+            return status == 200
         t = self.t
         names = [*(_LOOK if self.info is not None else ()), "mute", "unmute", "help"]
         commands = [{"command": n, "description": t[f"cmd_{n}"]} for n in names]
-        await self.notifier.api_call("setMyCommands", {"commands": commands},
-                                     client=client)
+        status, _ = await self.notifier.api_call(
+            "setMyCommands", {"commands": commands}, client=client)
+        return status == 200
 
-    # ── the panel ────────────────────────────────────────────────────────
+    # ── the `/` menu ─────────────────────────────────────────────────────
 
-    async def _ensure_panel(self, client=None, fresh: bool = False) -> None:
-        """One pinned message with buttons in this host's topic. It outlives
-        restarts, so it is looked for before a new one is made."""
-        if self.info is None or not (self.topic or fresh):
-            return
-        try:
-            await self._make_panel(client, fresh)
-        except Exception:
-            log.exception("could not set up the panel")     # a nicety
+    async def _has_menu(self) -> bool:
+        """Whether this bot keeps the menu of its chat. In a topic only after
+        /menu: Telegram lists the commands of every bot in the group."""
+        chat, _, state = (
+            await asyncio.to_thread(self.storage.get_meta, "menu") or "").rpartition("=")
+        return state == "on" if chat == self.chat_id else not self.topic
 
-    async def _make_panel(self, client, fresh: bool) -> None:
-        call = self.notifier.api_call
-        here = {"chat": self.chat_id, "topic": self.topic}
+    async def _on_menu(self, addressee: str, thread) -> None:
+        """/menu: one bot of the group keeps the menu, all others clear theirs.
+        Every bot hears it and decides for itself, so nobody is in charge."""
+        if addressee:
+            name = await self._own_username()
+            if not name:
+                return                      # Telegram did not say who we are
+            mine = addressee == name
+        else:
+            mine = thread == self.topic
+        await asyncio.to_thread(
+            self.storage.set_meta, menu=f"{self.chat_id}={'on' if mine else 'off'}")
+        done = await self._register_commands()
+        if mine:
+            name = esc(await self._own_username() or "bot")
+            await self._reply(self.t["menu_on"].format(bot=name) if done else self.t["failed"])
+
+    async def _remove_panel(self, client=None) -> None:
+        """1.4.1 pinned a message with buttons; take it away."""
         try:
             old = json.loads(await asyncio.to_thread(self.storage.get_meta, "panel") or "{}")
-        except ValueError:
-            old = {}
-        message = {
-            "chat_id": self.chat_id, "parse_mode": "HTML",
-            "text": self.t["panel"].format(host=esc(self.info.host)),
-            "reply_markup": {"inline_keyboard": [
-                [{"text": self.t[f"p_{n}"], "callback_data": f"p:{n}"} for n in row]
-                for row in _PANEL
-            ]},
-        }
-        same = {k: old.get(k) for k in here} == here
-        if same and not fresh:
-            status, body = await call(
-                "editMessageText", {**message, "message_id": old["id"]}, client=client)
-            alive = status == 200 or "not modified" in str(body.get("description"))
-            if status not in (200, 400):
-                return                      # no answer: it is probably still there
-            if alive:
-                if not old.get("pinned"):
-                    await self._pin_panel({**old}, client)
-                return
-        if self.topic:
-            message["message_thread_id"] = self.topic
-        status, body = await call(
-            "sendMessage", {**message, "disable_notification": True}, client=client)
-        new = (body.get("result") or {}).get("message_id")
-        if status != 200 or new is None:
-            log.warning("the panel was not sent: %s", body.get("description") or status)
-            return
-        await self._pin_panel({**here, "id": new}, client)
-        if old.get("id") and old.get("chat"):
-            # The one before, here or in the topic this host has left.
-            await call("deleteMessage", {"chat_id": old["chat"], "message_id": old["id"]},
-                       client=client)
-
-    async def _pin_panel(self, panel: dict, client) -> None:
-        status, body = await self.notifier.api_call("pinChatMessage", {
-            "chat_id": panel["chat"], "message_id": panel["id"], "disable_notification": True,
-        }, client=client)
-        if status != 200:
-            log.warning("the panel is not pinned, may the bot pin messages? %s",
-                        body.get("description") or status)
-        await asyncio.to_thread(
-            self.storage.set_meta, panel=json.dumps({**panel, "pinned": status == 200}))
-
-    async def _cmd_panel(self, args: list[str]) -> None:
-        await self._ensure_panel(fresh=True)
+            if old.get("id") and old.get("chat"):
+                where = {"chat_id": old["chat"], "message_id": old["id"]}
+                status, _ = await self.notifier.api_call("deleteMessage", where, client=client)
+                if status == 400:           # too old to delete, or gone already
+                    status, _ = await self.notifier.api_call(
+                        "unpinChatMessage", where, client=client)
+                if status not in (200, 400):
+                    return                  # no answer: again at the next start
+                await asyncio.to_thread(self.storage.set_meta, panel="")
+        except Exception:
+            log.exception("could not remove the old panel")
 
     async def _pick_log(self):
         """A button for every log, or words when there is none."""
@@ -365,13 +341,6 @@ class Bot:
             return
 
         data = str(cb.get("data") or "")
-        if data[:2] == "p:":
-            if self.info is None or data[2:] not in _LOOK:
-                await self._answer(cb_id, self.t["expired"])
-                return
-            await self._answer(cb_id, self.t["looking"])
-            await self._reply(await self._show(data[2:], []))
-            return
         if data[:2] in ("l:", "c:"):
             await self._look_button(cb_id, data)
             return
@@ -459,15 +428,20 @@ class Bot:
         if not self.allowed(chat_id, user_id):
             log.warning("ignored a command from user %s in chat %s", user_id, chat_id)
             return
-        addressee = text.split(maxsplit=1)[0].partition("@")[2].lower()
-        if addressee and addressee != await self._own_username():
+        command, _, addressee = text.split(maxsplit=1)[0].lower().partition("@")
+        thread = msg.get("message_thread_id") if msg.get("is_topic_message") else 0
+        if command == "/menu":
+            await self._on_menu(addressee, thread)
+            return
+        if self.topic:
+            # One group, a topic per company: the topic decides who answers.
+            # The name does not count, since a command picked from the menu
+            # always carries that of the bot which keeps the menu.
+            if thread != self.topic:
+                return
+        elif addressee and addressee != await self._own_username():
             # Several hosts can share a group, each with its own bot.
             log.info("ignored a command addressed to @%s", addressee)
-            return
-        # One group, a topic per company: a bare command is for the hosts of
-        # the topic it was written in. By name a bot can be asked anywhere.
-        thread = msg.get("message_thread_id") if msg.get("is_topic_message") else 0
-        if self.topic and not addressee and thread != self.topic:
             return
         reply = await self.run_command(text)
         if reply:
@@ -502,7 +476,7 @@ class Bot:
         handler = {
             "mute": self._cmd_mute, "unmute": self._cmd_unmute,
             "mutes": self._cmd_mutes, "ack": self._cmd_ack,
-            "panel": self._cmd_panel, "help": self._cmd_help, "start": self._cmd_help,
+            "help": self._cmd_help, "start": self._cmd_help,
         }.get(command)
         return await handler(args) if handler else None
 
