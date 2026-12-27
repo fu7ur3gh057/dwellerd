@@ -42,6 +42,11 @@ _LABELS = {
         "ago": "{duration} ago",
         "reloaded": "Configuration reloaded",
         "reload_failed": "Configuration reload failed — still running on the old one",
+        "updated": "Dwellerd updated",
+        "update_failed": "Update failed, rolled back to the previous version",
+        "update_blocked": "Update skipped, needs your attention",
+        "update_rollback_failed": "Update failed and so did the rollback: "
+                                  "check this host by hand",
         "btn_mute1": "🔕 Mute 1h",
         "btn_mute8": "🔕 Mute 8h",
         "btn_ack": "👍 Got it",
@@ -62,6 +67,11 @@ _LABELS = {
         "ago": "{duration} назад",
         "reloaded": "Конфигурация перезагружена",
         "reload_failed": "Не удалось перезагрузить конфигурацию — работаю на старой",
+        "updated": "Dwellerd обновлён",
+        "update_failed": "Обновление не удалось, возвращена прежняя версия",
+        "update_blocked": "Обновление пропущено, нужно вмешательство",
+        "update_rollback_failed": "Не удалось ни обновление, ни откат: "
+                                  "проверьте хост вручную",
         "btn_mute1": "🔕 Тихо 1ч",
         "btn_mute8": "🔕 Тихо 8ч",
         "btn_ack": "👍 Принял",
@@ -390,9 +400,10 @@ class TelegramNotifier:
         await self.send_text(self._with_footer(f"⏹ <b>{label}</b>"), silent=silent)
 
     async def send_notice(self, key: str, detail: str = "", silent: bool = False) -> None:
-        """A short daemon-level message: `reloaded` or `reload_failed`."""
+        """A short daemon-level message: `reloaded`, `reload_failed`,
+        `updated` or one of the `update_*` failures."""
         label = _LABELS[self.lang][key]
-        icon = "♻️" if key == "reloaded" else "⚠️"
+        icon = {"reloaded": "♻️", "updated": "⬆️", "update_rollback_failed": "🔴"}.get(key, "⚠️")
         body = f"{icon} <b>{label}</b>"
         if detail:
             body += f"\n\n<pre>{esc(trunc(detail, 800))}</pre>"

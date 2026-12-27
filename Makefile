@@ -10,7 +10,7 @@ PIP      := $(VENV)/bin/pip
 ROOT     := $(shell pwd)
 
 .PHONY: help venv setup run check test-alert report config validate \
-        install uninstall purge start stop restart reload status logs \
+        install remote update update-logs test-e2e uninstall purge start stop restart reload status logs \
         test lint clean
 
 help:
@@ -22,6 +22,9 @@ help:
 	@echo "    make config       show the resolved configuration"
 	@echo "    make validate     check the config file for mistakes"
 	@echo ""
+	@echo "  Another host"
+	@echo "    make remote       install or configure dwellerd on a host over SSH"
+	@echo ""
 	@echo "  Run"
 	@echo "    make run          run in the foreground (Ctrl-C to stop)"
 	@echo "    make check        run every check once and print the results"
@@ -32,6 +35,8 @@ help:
 	@echo "    sudo make install     install + start the systemd unit"
 	@echo "    sudo make uninstall   stop + remove the unit"
 	@echo "    sudo make purge       uninstall and delete the user, config and data"
+	@echo "    sudo make update      check git now, retrying a version that failed"
+	@echo "    make update-logs      what the auto-update has been doing"
 	@echo "    make start|stop|restart|reload|status|logs"
 	@echo ""
 	@echo "  Development"
@@ -70,6 +75,18 @@ validate: venv
 install:
 	@bash deploy/install.sh $(ARGS)
 
+remote:
+	@bash deploy/remote.sh $(ARGS)
+
+# Follows the branch the timer was set up with.
+update:
+	@cmd=$$(sed -n 's/^ExecStart=//p' /etc/systemd/system/$(SERVICE)-update.service 2>/dev/null); \
+	  [ -n "$$cmd" ] || { echo "auto-update is off: sudo make install ARGS=--auto-update"; exit 1; }; \
+	  $$cmd --retry
+
+update-logs:
+	@journalctl -u $(SERVICE)-update -n 100 --no-pager
+
 uninstall:
 	@bash deploy/uninstall.sh
 
@@ -96,7 +113,11 @@ logs:
 
 test: venv
 	@$(PIP) install -q pytest pytest-asyncio
-	@$(VENV)/bin/pytest tests/ -q
+	@$(PY) -m pytest tests/ -q
+
+# Real systemd in a container: install, update, rollback, SSH setup.
+test-e2e:
+	@bash tests/e2e/run.sh
 
 clean:
 	@rm -rf $(VENV) .pytest_cache

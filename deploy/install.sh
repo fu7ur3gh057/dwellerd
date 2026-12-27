@@ -4,7 +4,10 @@
 #   sudo ./deploy/install.sh              # run as a dedicated `dwellerd` user
 #   sudo ./deploy/install.sh --as-root    # run as root (for hosts where
 #                                         # panel ACLs block any other user)
+#   ... --auto-update [--branch=stable]   # follow a git branch from now on
+#   ... --no-auto-update                  # stop following it
 #
+# Without either flag, auto-update stays as it is.
 # Idempotent: safe to re-run after a `git pull` to pick up new code.
 set -euo pipefail
 
@@ -13,11 +16,18 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR=/etc/dwellerd
 STATE_DIR=/var/lib/dwellerd
 UNIT_PATH="/etc/systemd/system/${SERVICE}.service"
+UPDATE_SERVICE="/etc/systemd/system/${SERVICE}-update.service"
+UPDATE_TIMER="/etc/systemd/system/${SERVICE}-update.timer"
 AS_ROOT=0
+AUTO_UPDATE=keep
+BRANCH=""
 
 for arg in "$@"; do
   case "$arg" in
     --as-root) AS_ROOT=1 ;;
+    --auto-update) AUTO_UPDATE=on ;;
+    --no-auto-update) AUTO_UPDATE=off ;;
+    --branch=*) BRANCH="${arg#*=}" ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -27,6 +37,9 @@ green() { printf '\033[32m%s\033[0m\n' "$*"; }
 info()  { printf '  %s\n' "$*"; }
 
 [ "$(id -u)" -eq 0 ] || { red "run me with sudo"; exit 1; }
+case "$BRANCH" in
+  -*|*[!A-Za-z0-9._/-]*) red "bad branch name: $BRANCH"; exit 2 ;;
+esac
 command -v systemctl >/dev/null || { red "systemd not found — this host cannot run the service"; exit 1; }
 
 # ── the service user ─────────────────────────────────────────────────────
@@ -66,7 +79,16 @@ install -d -m 750 -o root -g "$RUN_GROUP" "$CONFIG_DIR"
 # ── the virtualenv ───────────────────────────────────────────────────────
 if [ ! -x "$INSTALL_DIR/.venv/bin/python" ]; then
   info "creating the virtualenv"
-  python3 -m venv "$INSTALL_DIR/.venv"
+  # The distribution's python3 may be too old with a newer one next to it.
+  PYTHON=""
+  for candidate in python3 python3.14 python3.13 python3.12 python3.11; do
+    if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+      PYTHON="$candidate"
+      break
+    fi
+  done
+  [ -n "$PYTHON" ] || { red "python 3.11 or newer is required"; exit 1; }
+  "$PYTHON" -m venv "$INSTALL_DIR/.venv"
 fi
 "$INSTALL_DIR/.venv/bin/pip" install -q --upgrade pip
 "$INSTALL_DIR/.venv/bin/pip" install -q -r "$INSTALL_DIR/requirements.txt"
@@ -138,3 +160,32 @@ else
   journalctl -u "$SERVICE" -n 30 --no-pager
   exit 1
 fi
+
+# ── auto-update ──────────────────────────────────────────────────────────
+# Last, so a failure here never leaves the daemon itself uninstalled.
+if [ "$AUTO_UPDATE" = keep ] && [ -f "$UPDATE_SERVICE" ]; then
+  # Render the units again: a new version may have changed them.
+  AUTO_UPDATE=on
+  [ -n "$BRANCH" ] || BRANCH="$(sed -n 's/^ExecStart=.*--branch=\([^ ]*\).*/\1/p' "$UPDATE_SERVICE")"
+fi
+case "$AUTO_UPDATE" in
+  on)
+    BRANCH="${BRANCH:-stable}"
+    sed -e "s|__INSTALL_DIR__|$INSTALL_DIR|g" -e "s|__BRANCH__|$BRANCH|g" \
+        "$INSTALL_DIR/deploy/dwellerd-update.service" > "$UPDATE_SERVICE"
+    cp "$INSTALL_DIR/deploy/dwellerd-update.timer" "$UPDATE_TIMER"
+    chmod 644 "$UPDATE_SERVICE" "$UPDATE_TIMER"
+    systemctl daemon-reload
+    systemctl enable "$SERVICE-update.timer" >/dev/null 2>&1
+    systemctl restart "$SERVICE-update.timer"
+    info "updates: following branch $BRANCH  (journalctl -u $SERVICE-update)"
+    ;;
+  off)
+    if [ -f "$UPDATE_TIMER" ]; then
+      systemctl disable --now "$SERVICE-update.timer" >/dev/null 2>&1 || true
+      rm -f "$UPDATE_SERVICE" "$UPDATE_TIMER"
+      systemctl daemon-reload
+    fi
+    info "updates: off"
+    ;;
+esac

@@ -1,0 +1,11 @@
+[Unit]
+Description=Update dwellerd from git
+Documentation=https://github.com/fu7ur3gh057/dwellerd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash __INSTALL_DIR__/deploy/update.sh --branch=__BRANCH__
+TimeoutStartSec=15min
+SyslogIdentifier=dwellerd-update

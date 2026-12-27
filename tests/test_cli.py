@@ -133,3 +133,68 @@ def test_plain_config_summary_includes_the_alert_settings(tmp_path, capsys):
     assert run(p, "config") == 0
     out = capsys.readouterr().out
     assert "confirm 3x" in out and "23:00-07:00" in out
+
+
+# ── update-notice ────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    calls = []
+
+    async def send_text(self, text, silent=False, reply_markup=None):
+        calls.append((text, silent))
+
+    monkeypatch.setattr("dwellerd.notify.telegram.TelegramNotifier.send_text", send_text)
+    return calls
+
+
+def notice_conf(tmp_path, extra=""):
+    p = tmp_path / "c.yaml"
+    p.write_text('hostname: box-1\ntelegram: {bot_token: t, chat_id: "1", lang: ru}\n' + extra)
+    return p
+
+
+@pytest.mark.parametrize("kind, title", [
+    ("updated", "Dwellerd обновлён"),
+    ("failed", "возвращена прежняя версия"),
+    ("blocked", "нужно вмешательство"),
+    ("rollback_failed", "проверьте хост вручную"),
+])
+def test_update_notice_names_the_host_versions_and_reason(tmp_path, sent, kind, title):
+    code = run(notice_conf(tmp_path), "update-notice", kind, "--old", "aaaaaaa",
+               "--new", "bbbbbbb", "--detail=-- <why>")
+    assert code == 0
+    ((text, _),) = sent
+    assert title in text and "box-1" in text
+    assert "aaaaaaa → bbbbbbb" in text and "-- &lt;why&gt;" in text
+
+
+def test_update_notice_redacts_and_keeps_the_end_of_a_long_detail(tmp_path, sent, capsys):
+    detail = "x" * 5000 + "\npassword=hunter2 the reason"
+    run(notice_conf(tmp_path), "update-notice", "failed", "--old", "a", "--new", "b",
+        "--detail", detail)
+    assert "the reason" in sent[0][0] and "hunter2" not in sent[0][0]
+    assert "hunter2" not in capsys.readouterr().out
+
+
+def test_update_notice_in_quiet_hours_only_a_failed_rollback_is_loud(tmp_path, sent):
+    quiet = 'alerts: {quiet_hours: {start: "00:00", end: "23:59"}}\n'
+    if time.strftime("%H:%M") == "23:59":
+        pytest.skip("the one minute outside the window")
+    p = notice_conf(tmp_path, quiet)
+    for kind in ("updated", "rollback_failed"):
+        run(p, "update-notice", kind, "--old", "a", "--new", "b")
+    assert [silent for _, silent in sent] == [True, False]
+
+
+def test_update_notice_without_telegram_is_not_an_error(conf, sent, capsys):
+    path, _ = conf
+    assert run(path, "update-notice", "updated", "--old", "a", "--new", "b") == 0
+    assert sent == [] and "updated" in capsys.readouterr().out
+
+
+def test_update_notice_rejects_an_unknown_kind(conf, sent):
+    path, _ = conf
+    assert run(path, "update-notice", "nope", "--old", "a", "--new", "b") == 2
+    assert sent == []

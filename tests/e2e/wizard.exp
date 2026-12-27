@@ -1,0 +1,19 @@
+# Runs deploy/remote.sh in a terminal, types the passwords, and accepts every
+# default in the setup wizard. Usage: expect wizard.exp <remote.sh arguments>
+set timeout 6
+set idle 0
+spawn bash /src/deploy/remote.sh {*}$argv
+expect {
+  "continue connecting" { send "yes\r"; exp_continue }
+  -re {(?i)password[^\r\n]*: ?$} { set idle 0; send "sudo-pass\r"; exp_continue }
+  -re {setup wizard again\? \[y/N\] $} { send "n\r"; exp_continue }
+  timeout {
+    # A quiet terminal is a prompt (or pip): Enter accepts the default.
+    incr idle
+    if {$idle > 60} { puts "gave up"; exit 99 }
+    send "\r"
+    exp_continue
+  }
+  eof
+}
+exit [lindex [wait] 3]

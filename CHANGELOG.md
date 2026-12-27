@@ -35,6 +35,15 @@
   crit`, missing fields, duplicate names; unknown keys as warnings.
 - New `make reload`; unit gained `ExecReload`.
 
+- **Auto-update** — `install.sh --auto-update --branch=stable`: a systemd timer
+  follows a git branch, checks a new version on a copy, installs it, and rolls
+  back if the daemon does not stay up. Reports to Telegram. `make update`,
+  `make update-logs`.
+- **`make remote`** — installs, configures or updates Dwellerd on another host
+  over SSH.
+- `install.sh` finds python 3.11+ when the default `python3` is older.
+- CI: tests, shellcheck, and an end-to-end run on a real systemd.
+
 ### Fixes
 - `decide_transition` no longer raises `KeyError` on an unknown level.
 - A cancelled check step can no longer record "announced" without sending.

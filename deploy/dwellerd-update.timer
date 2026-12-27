@@ -1,0 +1,11 @@
+[Unit]
+Description=Check git for a new dwellerd version
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=5min
+# So that many hosts do not all restart at the same moment.
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

@@ -46,6 +46,24 @@ make logs             # journalctl -u dwellerd -f
 The wizard sends a real test message before it writes anything, so a wrong
 token or chat id is caught in the terminal rather than at 4am.
 
+### On another host, over SSH
+
+```bash
+make remote
+```
+
+Asks for the host, user, port and key, logs in, and checks whether Dwellerd
+is there. If not, it installs it to `/opt/dwellerd` (with git, sudo and
+python from apt or dnf where they are missing), runs the wizard, starts the
+service and turns on [auto-update](#auto-update). If it is there, it moves it
+to the current version, keeps the config unless you ask for the wizard, and
+turns on auto-update. Safe to run again after an interruption.
+
+Without the questions: `./deploy/remote.sh root@203.0.113.7 -p 2222 -i ~/.ssh/key`.
+Options for the host go after `--`: `-- --branch=main`, `--as-root`,
+`--reconfigure`, `--no-auto-update`. Passwords are typed into ssh and sudo
+themselves; the script never sees them.
+
 ### What you need before running it
 
 1. A bot token from [@BotFather](https://t.me/BotFather).
@@ -286,7 +304,43 @@ Most of these are also make targets: `make check`, `make test-alert`,
 5. Writes the unit, enables it, starts it, and shows the journal if it
    failed to come up.
 
-Re-run it after a `git pull`; it is idempotent.
+Re-run it after a `git pull`; it is idempotent. Or let the host do that itself:
+
+### Auto-update
+
+```bash
+sudo make install ARGS="--auto-update --branch=stable"    # turn on
+sudo make install ARGS=--no-auto-update                   # turn off
+sudo make update                                          # check right now
+make update-logs                                          # what it has been doing
+```
+
+`make remote` turns it on by itself. A systemd timer looks at the branch
+about every 5 minutes. Outbound git only: no webhook, no open port. To
+release, move the branch:
+
+```bash
+git push origin main:stable
+```
+
+What happens on each host:
+
+1. The new version is tried on a copy: dependencies install, the code
+   imports, this host's config is still accepted. If not, nothing is touched.
+2. `install.sh` runs from the new version, then the daemon has to stay up for
+   20 seconds.
+3. If it does not, the previous version is put back, and the bad commit is
+   skipped until there is a newer one (or `sudo make update`).
+4. Telegram gets one message with the old and new commit, or the reason.
+
+It never overwrites local changes or unpushed commits in the checkout, and
+leaves a service you stopped alone. The config and the database are not part
+of the checkout. A rollback puts back the code, not the database, so schema
+changes have to stay additive.
+
+**Whoever can push to that branch has root on every host that follows it.**
+Use 2FA, and protect the branch: require the `ci` check, so only commits that
+passed the tests on `main` can be released.
 
 On control-panel hosts (FastPanel, ISPmanager) where ACLs on
 `/var/www/<panel-user>/` block every non-owner, `sudo make install
@@ -341,7 +395,8 @@ rest.
 ## Development
 
 ```bash
-make test          # 316 tests
+make test          # the test suite
+make test-e2e      # install, update and rollback on a real systemd (needs docker)
 make run           # uses ./config.yaml and ./data/
 ```
 

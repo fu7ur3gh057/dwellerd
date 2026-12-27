@@ -330,6 +330,34 @@ def cmd_mutes(args) -> int:
     return 0
 
 
+def cmd_update_notice(args) -> int:
+    """Tell the chat how an auto-update went. Called by deploy/update.sh."""
+    import time
+    from .logs.redact import redact_secrets
+    from .notify import TelegramNotifier
+
+    key = "updated" if args.kind == "updated" else f"update_{args.kind}"
+    # The detail can be the daemon's own journal, so treat it like any log.
+    # The end of it is where the reason is.
+    detail = "\n".join(filter(None, (
+        f"{args.old} → {args.new}", redact_secrets(args.detail.strip())[-700:],
+    )))
+    print(f"{key}: {detail}")
+    cfg = _load(args.config)
+    if not cfg.telegram.configured:
+        return 0
+    now = time.localtime()
+    quiet = cfg.alerts.quiet
+    silent = (args.kind != "rollback_failed" and quiet is not None
+              and quiet.contains(now.tm_hour * 60 + now.tm_min))
+    notifier = TelegramNotifier(
+        cfg.telegram.bot_token, cfg.telegram.chat_id,
+        lang=cfg.telegram.lang, proxy=cfg.telegram.proxy, hostname=cfg.hostname,
+    )
+    asyncio.run(notifier.send_notice(key, detail, silent=silent))
+    return 0
+
+
 # ── entry point ──────────────────────────────────────────────────────────
 
 
@@ -371,6 +399,12 @@ def build_parser() -> argparse.ArgumentParser:
     unmute.add_argument("pattern", nargs="?", default=None)
 
     sub.add_parser("mutes", help="list active mutes")
+
+    notice = sub.add_parser("update-notice", help="report an auto-update (used by deploy/update.sh)")
+    notice.add_argument("kind", choices=["updated", "failed", "blocked", "rollback_failed"])
+    notice.add_argument("--old", required=True)
+    notice.add_argument("--new", required=True)
+    notice.add_argument("--detail", default="")
     return parser
 
 
@@ -378,6 +412,7 @@ _COMMANDS = {
     "setup": cmd_setup, "run": cmd_run, "check": cmd_check,
     "test": cmd_test, "report": cmd_report, "config": cmd_config,
     "mute": cmd_mute, "unmute": cmd_unmute, "mutes": cmd_mutes,
+    "update-notice": cmd_update_notice,
 }
 
 
