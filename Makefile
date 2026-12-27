@@ -10,7 +10,7 @@ PIP      := $(VENV)/bin/pip
 ROOT     := $(shell pwd)
 
 .PHONY: help venv setup run check test-alert report config validate \
-        install remote update update-logs test-e2e uninstall purge start stop restart reload status logs \
+        install remote tokens update update-logs test-e2e uninstall purge start stop restart reload status logs \
         test lint clean
 
 help:
@@ -24,6 +24,7 @@ help:
 	@echo ""
 	@echo "  Another host"
 	@echo "    make remote       install or configure dwellerd on a host over SSH"
+	@echo "    make tokens       new bot tokens (and topics) for many hosts at once"
 	@echo ""
 	@echo "  Run"
 	@echo "    make run          run in the foreground (Ctrl-C to stop)"
@@ -77,6 +78,9 @@ install:
 
 remote:
 	@bash deploy/remote.sh $(ARGS)
+
+tokens: venv
+	@$(PY) deploy/tokens.py $(ARGS)
 
 # Follows the branch the timer was set up with.
 update:

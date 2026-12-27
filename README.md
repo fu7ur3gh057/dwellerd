@@ -68,6 +68,20 @@ Options for the host go after `--`: `-- --branch=main`, `--as-root`,
 `--reconfigure`, `--no-auto-update`. Passwords are typed into ssh and sudo
 themselves; the script never sees them.
 
+### New bot tokens for many hosts
+
+```bash
+make tokens
+```
+
+Asks for a host, its new token (hidden while you paste it) and, if you like, the
+link to a [topic](#one-group-a-topic-per-company), sets it up over SSH, and asks
+for the next one. A host tries its token with a real message and changes its
+config only if that arrived.
+
+Without questions: `make tokens ARGS=tokens.txt`, one line per host with
+`user@address token [link]`. Git ignores a file with that name.
+
 ### What you need before running it
 
 1. A bot token from [@BotFather](https://t.me/BotFather).
@@ -220,7 +234,12 @@ It sends a test message there and only then changes `chat_id` and `topic` in the
 config and reloads the service. A plain chat id works too. The wizard accepts
 the same link.
 
-A bare `/status` is answered by the hosts of the topic it is written in,
+In a topic every bot pins a panel with buttons: status, graph, top, logs,
+history, check. They are about that host only. The `/` menu is taken away there,
+because Telegram would list the commands of every bot in the group in every
+topic. The bots need the right to pin messages. `/panel` makes a new panel.
+
+A typed bare `/status` is answered by the hosts of the topic it is written in,
 `/status@that_bot` by one host. If a topic is deleted, messages go to the group
 itself. Everybody in a group can read all of its topics: Telegram has no
 access rules for them.

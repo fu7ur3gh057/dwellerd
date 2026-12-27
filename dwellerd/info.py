@@ -129,6 +129,7 @@ class HostInfo:
         self.checks = checks
         self.lang = normalize_lang(cfg.telegram.lang)
         self.t = _TEXT[self.lang]
+        self.host = cfg.hostname or "dwellerd"
         self.past = History(cfg, storage, self.checks)
 
     def _title(self, icon: str, name: str = "") -> str:
@@ -254,6 +255,9 @@ class HostInfo:
 
     def _names(self, names) -> list[str]:
         return self._listing([f"• <code>{esc(name)}</code>" for name in sorted(names)])
+
+    async def log_names(self) -> list[str]:
+        return sorted(await self._log_targets())
 
     async def logs(self, args: list[str]) -> str:
         t = self.t

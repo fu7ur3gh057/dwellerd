@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1 — 2026-12-27
+
+- **A pinned panel in every topic**: status, graph, top, logs, history and
+  check as buttons of that host. The `/` menu, which mixed the commands of all
+  bots, is gone there.
+- `/logs` without a name offers the logs as buttons.
+- `make tokens`: new bot tokens and topics for many hosts at once, over SSH.
+
 ## 1.4.0 — 2026-12-27
 
 - **Summaries with charts** at 09:00 and 21:00 (`report.at`) instead of a text
