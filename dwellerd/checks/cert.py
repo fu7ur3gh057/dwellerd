@@ -75,5 +75,5 @@ class CertCheck:
         summary = f"certificate expires in {max(0, math.floor(days))} d ({date})"
         return [(self.name, Result(
             level=level, kind="cert", detail=f"{self.host}: {summary}",
-            metrics={"host": self.host, "summary": summary},
+            metrics={"host": self.host, "summary": summary, "days": days},
         ))]

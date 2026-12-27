@@ -12,7 +12,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tg_hint": "Create a bot with @BotFather, then send it any message and "
                    "get your chat id from @userinfobot.",
         "ask_token": "Bot token",
-        "ask_chat": "Chat id (or -100... for a group)",
+        "ask_chat": "Chat id, or a link to a topic of a group",
+        "chat_bad": "That is neither a chat id nor a link like https://t.me/c/1234567890/12",
         "ask_proxy": "Proxy URL for Telegram (blank = none)",
         "tg_testing": "sending a test message",
         "tg_ok": "test message delivered",
@@ -55,9 +56,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "ask_digest": "Digest interval, seconds",
         "ask_retention": "Keep log history for, days",
 
-        "sec_report": "Periodic report",
-        "ask_report_yn": "Send a periodic status report?",
-        "ask_report_int": "Report interval, seconds",
+        "sec_report": "Daily summary",
+        "ask_report_yn": "Send a daily summary with charts?",
+        "ask_report_at": "At what times (server time)",
+        "report_at_bad": "Write times like 09:00, 21:00",
         "sec_heartbeat": "If the host dies",
         "heartbeat_hint": "A dead host cannot report itself. Create a check at "
                           "healthchecks.io (free) and paste its ping address: it "
@@ -84,7 +86,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "tg_hint": "Создай бота через @BotFather, напиши ему любое сообщение "
                    "и возьми свой chat id у @userinfobot.",
         "ask_token": "Токен бота",
-        "ask_chat": "Chat id (или -100... для группы)",
+        "ask_chat": "Chat id или ссылка на тему в группе",
+        "chat_bad": "Это не chat id и не ссылка вида https://t.me/c/1234567890/12",
         "ask_proxy": "Proxy для Telegram (пусто = без прокси)",
         "tg_testing": "отправляю тестовое сообщение",
         "tg_ok": "тестовое сообщение доставлено",
@@ -127,9 +130,10 @@ _STRINGS: dict[str, dict[str, str]] = {
         "ask_digest": "Интервал дайджеста, секунд",
         "ask_retention": "Хранить историю логов, дней",
 
-        "sec_report": "Периодический отчёт",
-        "ask_report_yn": "Присылать периодический отчёт о состоянии?",
-        "ask_report_int": "Интервал отчёта, секунд",
+        "sec_report": "Ежедневная сводка",
+        "ask_report_yn": "Присылать ежедневную сводку с графиками?",
+        "ask_report_at": "Во сколько (время сервера)",
+        "report_at_bad": "Напишите время так: 09:00, 21:00",
         "sec_heartbeat": "Если хост умрёт",
         "heartbeat_hint": "Мёртвый хост сам о себе не сообщит. Создайте проверку на "
                           "healthchecks.io (бесплатно) и вставьте её адрес: сервис "

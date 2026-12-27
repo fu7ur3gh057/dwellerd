@@ -11,7 +11,9 @@ import asyncio
 import socket
 from pathlib import Path
 
+from ..config import parse_clock
 from ..notify import TelegramNotifier
+from ..topic import connect, parse_target
 from . import probe, writer
 from .i18n import lang, set_lang, t
 from .ui import (
@@ -77,48 +79,33 @@ def _telegram() -> dict:
     info(t("tg_hint"))
     while True:
         token = ask(t("ask_token"))
-        chat_id = ask(t("ask_chat"))
+        target = ask(t("ask_chat"))
         proxy = ask(t("ask_proxy"), default="")
-        if not (token and chat_id):
+        if not (token and target):
             warn(t("tg_skip"))
             return {"bot_token": "", "chat_id": "", "proxy": ""}
-        if _test_telegram(token, chat_id, proxy):
-            return {"bot_token": token, "chat_id": chat_id, "proxy": proxy}
-        if not confirm(t("tg_retry"), default=True):
+        try:
+            chat_id, topic = parse_target(target)
+        except ValueError:
+            warn(t("chat_bad"))
+            continue
+        notifier = TelegramNotifier(token, chat_id, lang=lang(), proxy=proxy, topic=topic)
+        delivered = _test_telegram(notifier)
+        if not delivered and confirm(t("tg_retry"), default=True):
+            continue
+        if not delivered:
             warn(t("tg_skip"))
-            return {"bot_token": token, "chat_id": chat_id, "proxy": proxy}
+        return {"bot_token": token, "chat_id": notifier.chat_id, "topic": topic, "proxy": proxy}
 
 
-def _test_telegram(token: str, chat_id: str, proxy: str) -> bool:
+def _test_telegram(notifier: TelegramNotifier) -> bool:
     """Send a real message. Catching a bad token here saves the operator
     from discovering it at 4am when the first alert silently fails."""
-    notifier = TelegramNotifier(token, chat_id, lang=lang(), proxy=proxy)
-
     async def send() -> bool:
-        import httpx
-        payload = {
-            "chat_id": chat_id,
-            "text": "🟢 <b>Dwellerd</b>\n\nSetup test message.",
-            "parse_mode": "HTML",
-        }
-        kwargs: dict = {"timeout": 15}
-        if proxy:
-            kwargs["proxy"] = proxy
-        try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                response = await client.post(notifier.url, json=payload)
-        except Exception as e:
-            fail(f"{t('tg_fail')}: {type(e).__name__}: {e}")
-            return False
-        if response.status_code == 200:
-            return True
-        detail = ""
-        try:
-            detail = response.json().get("description", "")
-        except Exception:
-            detail = response.text[:200]
-        fail(f"{t('tg_fail')}: {response.status_code} {detail}")
-        return False
+        sent, why = await connect(notifier, "🟢 <b>Dwellerd</b>\n\nSetup test message.")
+        if not sent:
+            fail(f"{t('tg_fail')}: {why}")
+        return sent
 
     try:
         delivered = step(t("tg_testing"), lambda: asyncio.run(send()))
@@ -253,11 +240,14 @@ def _logs(answers: dict) -> dict:
 def _report() -> dict:
     section(t("sec_report"))
     if not confirm(t("ask_report_yn"), default=True):
-        return {"report_enabled": False, "report_interval": 10800}
-    return {
-        "report_enabled": True,
-        "report_interval": ask_int(t("ask_report_int"), default=10800, minimum=300),
-    }
+        return {"report_enabled": False, "report_at": ["09:00", "21:00"]}
+    while True:
+        times = ask(t("ask_report_at"), default="09:00, 21:00").replace(",", " ").split()
+        minutes = [parse_clock(x) for x in times]
+        if times and None not in minutes:
+            return {"report_enabled": True,
+                    "report_at": [f"{m // 60:02d}:{m % 60:02d}" for m in sorted(set(minutes))]}
+        warn(t("report_at_bad"))
 
 
 def _heartbeat() -> dict:

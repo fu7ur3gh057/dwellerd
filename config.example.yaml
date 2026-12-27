@@ -10,11 +10,12 @@
 telegram:
   bot_token: "123456:ABC-DEF..."   # from @BotFather
   chat_id: "123456789"             # your id from @userinfobot, or -100... for a group
+  # topic: 12                      # a topic of that group; easier: dwellerd chat <link>
   lang: en                         # en | ru
   # proxy: "socks5://127.0.0.1:1080"
 
-  # Buttons under alerts (🔕 Mute, 👍 Got it) and the /mute /unmute /mutes /ack
-  # commands. This is the only part that listens: it polls Telegram, which
+  # Buttons under alerts (📜 Logs, 🔄 Check now, 🔕 Mute, 👍 Got it) and the
+  # commands (/status, /graph, /mute ...). This is the only part that listens: it polls Telegram, which
   # means one process per bot token. false = push-only, no buttons.
   interactive: true
   # Telegram user ids allowed to press them (ask @userinfobot). Empty means
@@ -138,7 +139,12 @@ logs:
 
 report:
   enabled: true
-  interval: 10800         # every 3 hours: "the box is still alive, here it is"
+  # Daily summaries, server local time: what went wrong in the last 24 hours,
+  # disk growth, expiring certificates, and charts. Quote the times.
+  at: ["09:00", "21:00"]
+  charts: true            # false = text only, here and in the error digest
+  # Instead of `at`, a text report every so many seconds:
+  # interval: 3600
   # disks: ["/"]          # defaults to the disks watched above
   # interfaces: [eth0]    # limit the network line to these NICs
 

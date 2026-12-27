@@ -330,11 +330,112 @@ async def test_the_menu(store, lang):
     await bot._register_commands(None)
     (menu,) = api.methods("setMyCommands")
     assert [c["command"] for c in menu["commands"]] == [
-        "status", "top", "logs", "history", "check", "mute", "unmute", "help"]
+        "status", "top", "logs", "history", "graph", "check", "mute", "unmute", "help"]
     assert all(c["description"] for c in menu["commands"])
 
 
 def test_both_languages_have_the_same_texts():
-    from dwellerd import bot, info as info_module
-    for table in (bot._TEXT, info_module._TEXT):
+    from dwellerd import bot, charts, info as info_module, summary
+    from dwellerd.notify import telegram
+    for table in (bot._TEXT, info_module._TEXT, summary._TEXT, charts._TEXT, telegram._LABELS):
         assert table["en"].keys() == table["ru"].keys()
+
+
+# ── the Logs and Check buttons ───────────────────────────────────────────
+
+
+class One:
+    kind = "cpu"
+
+    def __init__(self, name, level="ok", detail="fine"):
+        self.name, self.level, self.detail = name, level, detail
+
+    async def run(self):
+        if self.level == "boom":
+            raise OSError("no")
+        return Result(self.level, self.detail)
+
+
+class Many:
+    kind, name = "docker", "docker"
+
+    def __init__(self, *rows):
+        self.rows = rows
+
+    async def run_multi(self):
+        return [(n, Result(level, detail)) for n, level, detail in self.rows]
+
+
+async def test_recheck_answers_about_that_alert_only(store):
+    checks = [One("cpu", "warn", "CPU <85%>"), One("memory"),
+              Many(("docker:app", "ok", "up"), ("docker:app-db", "crit", "exited"))]
+    i = info(store, checks)
+    text = balanced(await i.recheck("cpu"))
+    assert "🟡" in text and "CPU &lt;85%&gt;" in text and "memory" not in text
+    text = await i.recheck("docker:app")
+    assert "✅" in text and "app-db" not in text
+    assert store.all_states() == [] and store.alerts_since(0) == []
+
+
+async def test_recheck_when_there_is_nothing_left_to_check(store):
+    i = info(store, [One("cpu"), Many(("docker:web", "ok", "up"))])
+    for name in ("docker:gone", "disk-old", "docker:", "log:nginx"):
+        assert "nothing to check" in await i.recheck(name)
+
+
+async def test_recheck_when_docker_itself_or_the_check_is_broken(store):
+    i = info(store, [Many(("docker", "crit", "daemon unavailable")), One("cpu", "boom")])
+    assert "daemon unavailable" in await i.recheck("docker:app")
+    assert "the check itself failed" in await i.recheck("cpu")
+
+
+def press(data, user=7, markup=None):
+    message = {"message_id": 5, "chat": {"id": int(CHAT)}}
+    if markup:
+        message["reply_markup"] = {"inline_keyboard": markup}
+    return {"update_id": 1, "callback_query": {
+        "id": "cb", "from": {"id": user}, "data": data, "message": message}}
+
+
+async def test_the_buttons_answer_with_a_new_message_and_stay(store, docker):
+    docker(PS)
+    api = FakeApi()
+    cfg = parse({"checks": {"docker": {"enabled": True}}})
+    bot = Bot(api, store, chat_id=CHAT, info=HostInfo(
+        cfg, store, [Many(("docker:app", "ok", "up again"))]))
+    tid = store.target_id("docker:app")
+    await bot.handle_update(press(f"l:{tid}"))
+    await bot.handle_update(press(f"c:{tid}"))
+    logs, check = api.texts
+    assert "db down" in logs and "hunter2" not in logs
+    assert "up again" in check
+    assert [a["text"] for a in api.methods("answerCallbackQuery")] == ["Looking…"] * 2
+    assert api.methods("editMessageReplyMarkup") == []
+
+
+@pytest.mark.parametrize("data", ["l:", "l:x", "c:-1", "c:9999", "l:1:2", "c:٣", "l:" + "9" * 60])
+async def test_forged_look_buttons_show_nothing(store, data):
+    store.target_id("docker:app")
+    api = FakeApi()
+    await Bot(api, store, chat_id=CHAT, info=info(store)).handle_update(press(data))
+    assert api.texts == [] and "expired" in api.methods("answerCallbackQuery")[0]["text"]
+
+
+async def test_strangers_cannot_read_logs_with_a_button(store, docker):
+    docker(PS)
+    api = FakeApi()
+    bot = Bot(api, store, chat_id=CHAT, admins=["1"], info=info(store))
+    await bot.handle_update(press(f"l:{store.target_id('docker:app')}", user=2))
+    assert api.texts == [] and docker.calls() == []
+    assert api.methods("answerCallbackQuery")[0]["text"] == "Not allowed"
+
+
+async def test_muting_keeps_the_look_buttons(store):
+    api = FakeApi()
+    tid = store.target_id("docker:app")
+    look = [{"text": "L", "callback_data": f"l:{tid}"}, {"text": "C", "callback_data": f"c:{tid}"}]
+    mute = [{"text": "M", "callback_data": f"m:{tid}:60"}]
+    await Bot(api, store, chat_id=CHAT).handle_update(press(f"m:{tid}:60", markup=[look, mute]))
+    (edit,) = api.methods("editMessageReplyMarkup")
+    rows = edit["reply_markup"]["inline_keyboard"]
+    assert rows[1:] == [look] and "Muted until" in rows[0][0]["text"]

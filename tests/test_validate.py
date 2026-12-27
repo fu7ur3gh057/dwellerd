@@ -203,3 +203,15 @@ def test_the_new_sections_are_known():
                       "certs": {"warn_days": 20, "crit_days": 5, "hosts": ["a.com:993"]}}}
     assert [p for p in validate(raw) if p.path != "telegram"] == []
     assert not [p for p in validate({"heartbeat": "https://x"}) if p.path != "telegram"]
+
+
+def test_report_times_are_checked():
+    assert not problems_of("report: {at: ['09:00', 21:00], charts: true}\n")
+    for bad in ("['9 am']", "['24:00']", "[]", "[true]", "noon"):
+        assert errors(problems(f"report: {{at: {bad}}}\n")), bad
+    both = problems("report: {at: ['09:00'], interval: 3600}\n")
+    assert not errors(both) and any(p.path == "report.interval" for p in both)
+
+
+def problems_of(text):
+    return [p for p in problems(text) if p.path.startswith("report")]

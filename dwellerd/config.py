@@ -45,6 +45,7 @@ def default_data_dir() -> Path:
 class TelegramConfig:
     bot_token: str = ""
     chat_id: str = ""
+    topic: int = 0              # a topic of that group; 0 = the chat itself
     lang: str = "en"
     proxy: str = ""
     # Buttons under alerts and the /mute /ack commands. Needs the daemon to
@@ -183,10 +184,19 @@ class LogsConfig:
     sources: list[LogSourceConfig] = field(default_factory=list)
 
 
+# What the wizard used to write. Nobody chose it, so it does not count as
+# asking for a report every so often.
+OLD_REPORT_INTERVAL = 10800.0
+
+
 @dataclass
 class ReportConfig:
     enabled: bool = True
-    interval: float = 10800.0   # 3h
+    # Times of the daily summaries, minutes since midnight. Empty = send the
+    # older text report every `interval` seconds instead.
+    at: list[int] = field(default_factory=lambda: [9 * 60, 21 * 60])
+    interval: float = OLD_REPORT_INTERVAL
+    charts: bool = True         # pictures with the summaries and the error digest
     disks: list[str] = field(default_factory=lambda: ["/"])
     interfaces: list[str] = field(default_factory=list)
 
@@ -341,6 +351,21 @@ def parse_clock(value) -> int | None:
     return int(m.group(1)) * 60 + int(m.group(2))
 
 
+def _topic(raw) -> int:
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0                    # the group itself beats no messages at all
+
+
+def _times(raw) -> list[int]:
+    """`"09:00"` or a list of such times; what is not a time is left out."""
+    if raw is None or isinstance(raw, bool):
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    return sorted({m for m in map(parse_clock, items) if m is not None})
+
+
 def _quiet(raw) -> QuietHours | None:
     if not isinstance(raw, dict):
         return None
@@ -371,6 +396,7 @@ def parse(raw: dict, source: Path | None = None) -> Config:
     cfg.telegram = TelegramConfig(
         bot_token=str(_f(tg, "bot_token", "")),
         chat_id=str(_f(tg, "chat_id", "")),
+        topic=_topic(tg.get("topic")),
         lang=str(_f(tg, "lang", "en")),
         proxy=str(_f(tg, "proxy", "")),
         interactive=bool(_f(tg, "interactive", True)),
@@ -417,9 +443,15 @@ def parse(raw: dict, source: Path | None = None) -> Config:
     )
 
     rp = _f(raw, "report", {}) or {}
+    every = float(_f(rp, "interval", OLD_REPORT_INTERVAL))
+    at = _times(rp.get("at"))
+    if not at and every == OLD_REPORT_INTERVAL:
+        at = ReportConfig().at
     cfg.report = ReportConfig(
         enabled=bool(_f(rp, "enabled", True)),
-        interval=float(_f(rp, "interval", 10800.0)),
+        at=at,
+        interval=every,
+        charts=bool(_f(rp, "charts", True)),
         disks=[str(d) for d in (_f(rp, "disks", []) or [])]
               or [d.path for d in cfg.checks.disks],
         interfaces=[str(i) for i in (_f(rp, "interfaces", []) or [])],

@@ -9,6 +9,7 @@
     mute      silence alerts for a while:  dwellerd mute 2h [pattern]
     unmute    lift one mute, or all of them
     mutes     list the active mutes
+    chat      move to another chat, or a topic of a group: dwellerd chat <link>
 """
 from __future__ import annotations
 
@@ -163,7 +164,7 @@ def cmd_test(args) -> int:
         return 2
     notifier = TelegramNotifier(
         cfg.telegram.bot_token, cfg.telegram.chat_id,
-        lang=cfg.telegram.lang, proxy=cfg.telegram.proxy, hostname=cfg.hostname,
+        lang=cfg.telegram.lang, proxy=cfg.telegram.proxy, hostname=cfg.hostname, topic=cfg.telegram.topic,
     )
     level = args.level if args.level in ("ok", "warn", "crit") else "warn"
     alert = Alert(
@@ -179,27 +180,35 @@ def cmd_test(args) -> int:
 
 
 def cmd_report(args) -> int:
+    from .checks import build_checks
     from .notify import TelegramNotifier
     from .report import ReportBuilder
     from .storage import Storage
+    from .summary import History, Picture, plain
 
     cfg = _load(args.config)
     storage = Storage(cfg.db)
     storage.connect()
 
     async def build() -> int:
-        text = await ReportBuilder(cfg, storage).build()
+        if cfg.report.at:
+            # A terminal has no use for the picture.
+            if args.print or not cfg.telegram.configured:
+                cfg.report.charts = False
+            report = await History(cfg, storage, build_checks(cfg, storage)).summary()
+        else:
+            report = Picture(None, await ReportBuilder(cfg, storage).build())
         if args.print or not cfg.telegram.configured:
-            # Strip the HTML so a terminal reader sees the same content.
-            import re
-            print(re.sub(r"<[^>]+>", "", text))
+            print(plain(report.text))
             return 0
         notifier = TelegramNotifier(
             cfg.telegram.bot_token, cfg.telegram.chat_id,
             lang=cfg.telegram.lang, proxy=cfg.telegram.proxy,
-            hostname=cfg.hostname,
+            hostname=cfg.hostname, topic=cfg.telegram.topic,
         )
-        if not await notifier.send_text(text):
+        sent = await (notifier.send_text(report.text) if report.png is None
+                      else notifier.send_photo(report.png, report.caption, text=report.text))
+        if not sent:
             print("error: Telegram did not accept the report", file=sys.stderr)
             return 1
         print(f"report sent to chat {cfg.telegram.chat_id}")
@@ -223,7 +232,8 @@ def cmd_config(args) -> int:
     print(f"database:  {cfg.db}")
     print(f"hostname:  {cfg.hostname or '(unset)'}")
     print(f"telegram:  {'configured' if cfg.telegram.configured else 'NOT configured'}"
-          f" (lang {cfg.telegram.lang})")
+          f" (lang {cfg.telegram.lang}"
+          f"{f', topic {cfg.telegram.topic}' if cfg.telegram.topic else ''})")
     print(f"interval:  {checks.interval:.0f}s")
     print(f"disks:     {', '.join(d.path for d in checks.disks)}")
     print(f"http:      {len(checks.http)} probe(s)")
@@ -232,8 +242,9 @@ def cmd_config(args) -> int:
           f" ({len(checks.docker.containers) or 'all'} container(s))")
     print(f"logs:      {'on' if cfg.logs.enabled else 'off'}"
           f" — {len(cfg.logs.sources)} source(s), level {cfg.logs.level}")
-    print(f"report:    {'on' if cfg.report.enabled else 'off'}"
-          f" every {cfg.report.interval:.0f}s")
+    when = (", ".join(f"at {m // 60:02d}:{m % 60:02d}" for m in cfg.report.at)
+            or f"every {cfg.report.interval:.0f}s")
+    print(f"report:    {when if cfg.report.enabled else 'off'}")
     print(f"heartbeat: {f'on, every {cfg.heartbeat.interval:.0f}s' if cfg.heartbeat.url else 'off'}")
     a = cfg.alerts
     quiet = "off"
@@ -335,6 +346,67 @@ def cmd_mutes(args) -> int:
     return 0
 
 
+def cmd_chat(args) -> int:
+    """Move this host to another chat or topic: test first, then save."""
+    import subprocess
+    from .config import SYSTEM_CONFIG
+    from .notify import TelegramNotifier
+    from .notify.telegram import esc
+    from .topic import connect, is_admin, parse_target, set_target
+    from .wizard import writer
+
+    try:
+        chat_id, topic = parse_target(args.target)
+    except ValueError as e:
+        print(f"error: {e}\nIn Telegram: open the topic, tap its name, copy the link "
+              "(https://t.me/c/1234567890/12).", file=sys.stderr)
+        return 2
+    cfg = _load(args.config)
+    tg = cfg.telegram
+    if not tg.bot_token:
+        print("error: there is no bot token yet — run `dwellerd setup`", file=sys.stderr)
+        return 2
+    path = Path(cfg.source_path).resolve()
+    if not (os.access(path, os.W_OK) and os.access(path.parent, os.W_OK)):
+        print(f"error: cannot write {path} — run it with sudo", file=sys.stderr)
+        return 2
+    text = path.read_text(encoding="utf-8")
+    try:
+        set_target(text, chat_id, topic)        # before anything is sent
+    except ValueError as e:
+        print(f"error: {e}. Set it by hand in {path}:\n"
+              f"  chat_id: \"{chat_id}\"\n  topic: {topic}", file=sys.stderr)
+        return 1
+
+    notifier = TelegramNotifier(tg.bot_token, chat_id, lang=tg.lang, proxy=tg.proxy, topic=topic)
+
+    async def test():
+        sent, why = await connect(
+            notifier, f"🟢 <b>{esc(cfg.hostname or 'Dwellerd')}</b>\n"
+            + ("Теперь пишу сюда." if tg.lang.startswith("ru") else "I write here from now on."))
+        return sent, why, sent and await is_admin(notifier)
+    sent, why, admin = asyncio.run(test())
+    if not sent:
+        print(f"error: Telegram refused: {why}\nNothing was changed. Is the bot in that "
+              "group, and does the topic exist?", file=sys.stderr)
+        return 1
+    backup = writer.write(path, set_target(text, notifier.chat_id, topic))
+    print(f"saved to {path} (the old one: {backup})")
+    if not admin:
+        print("note: the bot is not an admin of the group, so it only sees commands "
+              "with its name: /status@bot. Make it an admin to use a bare /status.")
+    if path == SYSTEM_CONFIG and subprocess.run(
+            ["systemctl", "is-active", "--quiet", "dwellerd"]).returncode == 0:
+        if subprocess.run(["systemctl", "reload", "dwellerd"]).returncode != 0:
+            print("error: saved, but the reload failed — run "
+                  "`sudo systemctl restart dwellerd`", file=sys.stderr)
+            return 1
+        print("reloaded: the service uses it already")
+    else:
+        print("restart or reload dwellerd to apply it")
+    return 0
+
+
 def cmd_update_notice(args) -> int:
     """Tell the chat how an auto-update went. Called by deploy/update.sh."""
     import time
@@ -366,7 +438,7 @@ def cmd_update_notice(args) -> int:
         storage = None
     notifier = TelegramNotifier(
         cfg.telegram.bot_token, cfg.telegram.chat_id,
-        lang=cfg.telegram.lang, proxy=cfg.telegram.proxy, hostname=cfg.hostname,
+        lang=cfg.telegram.lang, proxy=cfg.telegram.proxy, hostname=cfg.hostname, topic=cfg.telegram.topic,
         outbox=storage,
     )
     try:
@@ -419,6 +491,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mutes", help="list active mutes")
 
+    chat = sub.add_parser("chat", help="send everything to another chat or topic of a group")
+    chat.add_argument("target", help="link to the topic (https://t.me/c/1234567890/12) or a chat id")
+
     notice = sub.add_parser("update-notice", help="report an auto-update (used by deploy/update.sh)")
     notice.add_argument("kind", choices=["updated", "failed", "blocked", "rollback_failed"])
     notice.add_argument("--old", required=True)
@@ -431,7 +506,7 @@ _COMMANDS = {
     "setup": cmd_setup, "run": cmd_run, "check": cmd_check,
     "test": cmd_test, "report": cmd_report, "config": cmd_config,
     "mute": cmd_mute, "unmute": cmd_unmute, "mutes": cmd_mutes,
-    "update-notice": cmd_update_notice,
+    "chat": cmd_chat, "update-notice": cmd_update_notice,
 }
 
 

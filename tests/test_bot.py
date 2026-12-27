@@ -19,6 +19,7 @@ class FakeApi:
     def __init__(self, script=None):
         self.calls = []             # (method, payload)
         self.texts = []             # messages the bot sent
+        self.photos = []
         self.script = list(script or [])
         self.me = (200, {"ok": True, "result": {"username": "Dweller_Bot"}})
 
@@ -43,6 +44,9 @@ class FakeApi:
 
     async def send_text(self, text, silent=False, reply_markup=None, keep=True):
         self.texts.append(text)
+
+    async def send_photo(self, png, caption, text="", silent=False, keep=True):
+        self.photos.append((png, caption, keep))
 
     def methods(self, name):
         return [p for m, p in self.calls if m == name]

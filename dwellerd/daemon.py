@@ -40,6 +40,7 @@ from .notify.batcher import AlertBatcher
 from .report import ReportBuilder
 from .state import decide_transition
 from .storage import Storage
+from .summary import DOWNTIME, History, last_slot, metric_value
 from .top import top_processes
 from .validate import errors, validate
 
@@ -53,6 +54,11 @@ _PRUNE_INTERVAL = 3600.0
 # an "unexpected restart" notice can be.
 _HEARTBEAT_INTERVAL = 30.0
 _OUTBOX_INTERVAL = 15.0
+# A stop shorter than this (an update, a restart) is not worth a mention.
+_DOWNTIME_MIN = 300.0
+_SUMMARY_POLL = 20.0
+# A summary missed by less than this (a restart at nine sharp) is still sent.
+_SUMMARY_LATE = 3600.0
 # deploy/update.sh keeps this file while it restarts us. It reports the
 # update itself, so "stopped" and "started" would only be noise. Ignored
 # once it is too old to belong to a running update.
@@ -70,6 +76,7 @@ class Daemon:
         self.processor: LogProcessor | None = None
         self.report: ReportBuilder | None = None
         self.bot: Bot | None = None
+        self.past = History(cfg, self.storage, self.checks)
         self._tasks: list[asyncio.Task] = []
         self._inflight: set[asyncio.Task] = set()   # gate steps that must finish
         self._background: set[asyncio.Task] = set()
@@ -86,6 +93,7 @@ class Daemon:
                 hostname=cfg.hostname,
                 interactive=cfg.telegram.interactive,
                 outbox=self.storage,
+                topic=cfg.telegram.topic,
             )
         log.warning(
             "telegram is not configured — alerts will only go to the log. "
@@ -138,7 +146,12 @@ class Daemon:
             last_seen = float(self.storage.get_meta("last_seen") or 0.0)
         except ValueError:
             last_seen = 0.0
-        self.storage.set_meta(run_state="running", last_seen=time.time())
+        now = time.time()
+        self.storage.set_meta(run_state="running", last_seen=now)
+        if last_seen > 0 and now - last_seen >= _DOWNTIME_MIN:
+            # For the charts and /history: nothing was watched meanwhile.
+            self.storage.record_alert(DOWNTIME, "crit", "downtime", "was not running", ts=last_seen)
+            self.storage.record_alert(DOWNTIME, "ok", "downtime", "running again", ts=now)
         if prev != "running":
             return None, last_seen
         try:
@@ -195,14 +208,17 @@ class Daemon:
         if self.notifier is not None and self.notifier.interactive:
             self.bot = Bot(
                 self.notifier, self.storage, chat_id=cfg.telegram.chat_id,
-                admins=cfg.telegram.admins, lang=cfg.telegram.lang,
+                topic=cfg.telegram.topic, admins=cfg.telegram.admins, lang=cfg.telegram.lang,
                 info=HostInfo(cfg, self.storage, self.checks),
             )
             tasks.append(asyncio.create_task(
                 self._supervise("telegram bot", self.bot.run), name="bot",
             ))
 
-        if cfg.report.enabled:
+        self.past = History(cfg, self.storage, self.checks)
+        if cfg.report.enabled and cfg.report.at:
+            tasks.append(asyncio.create_task(self._summary_loop(), name="summary"))
+        elif cfg.report.enabled:
             self.report = ReportBuilder(cfg, self.storage)
             tasks.append(asyncio.create_task(self._report_loop(), name="report"))
 
@@ -357,6 +373,7 @@ class Daemon:
             result = await asyncio.wait_for(check.run(), timeout=_CHECK_TIMEOUT)
             results = [(check.name, result)]
 
+        await self._keep_readings(results)
         for name, result in results:
             # The gate step writes state and then queues the alert. If the
             # task were cancelled between those two (a reload, a shutdown)
@@ -366,6 +383,16 @@ class Daemon:
             self._inflight.add(step)
             step.add_done_callback(self._inflight.discard)
             await asyncio.shield(step)
+
+    async def _keep_readings(self, results: list) -> None:
+        """For the charts. Must never get in the way of an alert."""
+        try:
+            for name, result in results:
+                value = metric_value(result)
+                if value is not None:
+                    await asyncio.to_thread(self.storage.record_metric, name, value)
+        except Exception:
+            log.exception("could not store a reading")
 
     async def _process(self, name: str, result) -> None:
         try:
@@ -484,11 +511,52 @@ class Daemon:
             return
         log.info("log digest: %d distinct signature(s)", len(items))
         if self.notifier is not None:
+            try:
+                png = await self.past.errors()
+            except Exception:
+                log.exception("no chart for the error digest")
+                png = None
             await self.notifier.send_log_digest(
-                items, period, silent=self._quiet_now(),
+                items, period, silent=self._quiet_now(), png=png,
             )
 
     # ── periodic loops ───────────────────────────────────────────────────
+
+    async def _summary_loop(self) -> None:
+        while True:
+            # Short naps instead of one long sleep: the clock can be set, and
+            # a suspended machine does not count the hours. The nap comes
+            # first, so that after a restart the checks have run once.
+            await asyncio.sleep(_SUMMARY_POLL)
+            try:
+                await self._summary_tick(time.time())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("summary failed")
+
+    async def _summary_tick(self, now: float) -> bool:
+        """Send the summary if its time has come. True if it was sent."""
+        slot = last_slot(self.cfg.report.at, now)
+        try:
+            done = float(await asyncio.to_thread(self.storage.get_meta, "summary_slot") or "nan")
+        except ValueError:
+            done = float("nan")
+        if done == slot:
+            return False
+        # Marked first: a crash while sending must not repeat it forever.
+        await asyncio.to_thread(self.storage.set_meta, summary_slot=slot)
+        if done != done or slot < done or now - slot > _SUMMARY_LATE:
+            return False                    # just installed, or too late
+        summary = await self.past.summary(now)
+        if self.notifier is None:
+            log.info("summary:\n%s", summary.text)
+        elif summary.png is None:
+            await self.notifier.send_text(summary.text, silent=self._quiet_now())
+        else:
+            await self.notifier.send_photo(
+                summary.png, summary.caption, text=summary.text, silent=self._quiet_now())
+        return True
 
     async def _report_loop(self) -> None:
         assert self.report is not None

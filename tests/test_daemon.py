@@ -27,8 +27,12 @@ class FakeNotifier:
     async def send_log_first(self, source, sample, silent=False, target_id=0):
         self.sent.append(("first", source, silent))
 
-    async def send_log_digest(self, items, period="", silent=False):
+    async def send_log_digest(self, items, period="", silent=False, png=None):
         self.sent.append(("digest", items, silent))
+        self.png = png
+
+    async def send_photo(self, png, caption, text="", silent=False, keep=True):
+        self.sent.append(("photo", caption, silent))
 
     async def send_text(self, text, silent=False):
         self.sent.append(("text", text, silent))

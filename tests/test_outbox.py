@@ -190,3 +190,83 @@ async def test_the_daemon_delivers_an_alert_after_an_outage(tg, tmp_path, monkey
         loop.cancel()
         await asyncio.gather(loop, return_exceptions=True)
         d.storage.close()
+
+
+# ── pictures ─────────────────────────────────────────────────────────────
+
+
+class PhotoTelegram(Telegram):
+    """Also takes multipart uploads, as sendPhoto does."""
+
+    def __init__(self):
+        super().__init__()
+        self.photo_status, self.photos = 200, []
+
+    async def _serve(self, reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+        body = await reader.readexactly(int(head.split("content-length:")[1].split("\r\n")[0]))
+        if "multipart/form-data" in head:
+            self.photos.append(body)
+            status = self.photo_status
+        else:
+            status = self.status
+            if status == 200:
+                self.accepted.append(json.loads(body))
+        writer.write(f"HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode())
+        await writer.drain()
+        writer.close()
+
+
+@pytest.fixture
+async def photo_tg(tg):
+    t = PhotoTelegram()
+    await t.start()
+    yield t
+    t.server.close()
+
+
+async def test_a_picture_goes_out_with_its_caption(photo_tg, store):
+    n = notifier(photo_tg, store)
+    assert await n.send_photo(b"\x89PNG-data", "<b>Привет</b>", silent=True) is True
+    (body,) = photo_tg.photos
+    for part in (b"\x89PNG-data", "<b>Привет</b>".encode(), b'name="photo"', b'name="chat_id"',
+                 b'name="caption"', b'name="disable_notification"\r\n\r\ntrue', b"HTML"):
+        assert part in body
+    assert b'name="text"' not in body and photo_tg.accepted == []
+
+
+@pytest.mark.parametrize("status, tries", [(400, 1), (413, 1), (500, 2), (429, 2)])
+async def test_a_refused_picture_becomes_text(photo_tg, store, status, tries):
+    photo_tg.photo_status = status
+    assert await notifier(photo_tg, store).send_photo(b"x", "short", text="the long text") is True
+    assert photo_tg.texts == ["the long text"] and len(photo_tg.photos) == tries
+
+
+async def test_with_telegram_down_the_text_of_a_picture_is_kept(photo_tg, store):
+    photo_tg.photo_status = photo_tg.status = 502
+    n = notifier(photo_tg, store)
+    assert await n.send_photo(b"x", "summary") is False
+    assert store.outbox_next()["text"] == "summary"
+    store.outbox_done(store.outbox_next()["id"])
+    await n.send_photo(b"x", "an answer", keep=False)
+    assert store.outbox_next() is None
+
+
+def test_pictures_go_to_the_photo_method():
+    n = TelegramNotifier("t", "chat")
+    assert n.url.replace("/sendMessage", "/sendPhoto") == "https://api.telegram.org/bott/sendPhoto"
+
+
+async def test_a_long_digest_fits_under_a_picture(photo_tg, store):
+    items = [{"source": "app<&>" * 9, "count": 900 - i, "sample": "<b>&" * 90} for i in range(25)]
+    n = notifier(photo_tg, store)
+    n.hostname = "box"
+    caption = n.render_digest_caption(items)
+    assert len(caption) <= 1024 and caption.endswith("<i>box</i>")
+    assert caption.count("<b>") == caption.count("</b>") and "900×" in caption
+    shown = caption.count("×</b>")
+    assert 0 < shown < 25 and f"{25 - shown} more" in caption
+    await n.send_log_digest(items, png=b"img")
+    assert len(photo_tg.photos) == 1 and photo_tg.accepted == []
+    await n.send_log_digest(items)
+    assert len(photo_tg.accepted) == 1

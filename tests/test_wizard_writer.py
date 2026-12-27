@@ -31,7 +31,7 @@ ANSWERS = {
     "digest_interval": 1800,
     "retention_days": 7,
     "report_enabled": True,
-    "report_interval": 7200,
+    "report_at": ["08:30", "20:00"],
 }
 
 
@@ -51,6 +51,7 @@ def test_answers_survive_the_round_trip():
     assert cfg.hostname == "prod-1"
     assert cfg.checks.interval == 30
     assert cfg.checks.cpu.warn == 75 and cfg.checks.cpu.crit == 85
+    assert cfg.report.at == [8 * 60 + 30, 20 * 60] and cfg.report.charts
 
 
 def test_every_answer_becomes_a_check():

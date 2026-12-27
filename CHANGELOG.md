@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0 — 2026-12-27
+
+- **Summaries with charts** at 09:00 and 21:00 (`report.at`) instead of a text
+  report every 3 hours: cpu, memory and disks for 24 hours, what broke and for
+  how long, disk growth, expiring certificates.
+- A config with the old default `report.interval: 10800` switches by itself.
+  Any other interval keeps the text report.
+- **`/graph`**: `/graph cpu 7d`, `/graph errors`. The error digest has a chart.
+- **Buttons under alerts**: 📜 Logs and 🔄 Check now.
+- **Topics**: `dwellerd chat <link to a topic>` moves a host to a topic of a
+  group. A bare command is answered by the hosts of that topic.
+- Readings are kept for a month. Times when Dwellerd was not running show up
+  in `/history` and on the charts.
+- New dependency: Pillow. It runs in a separate process, only while drawing.
+
 ## 1.3.0 — 2026-12-27
 
 - **Telegram commands to look at the host**: `/status`, `/top`, `/logs`,

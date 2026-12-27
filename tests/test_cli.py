@@ -209,7 +209,7 @@ def test_test_command_admits_that_telegram_refused(tmp_path, monkeypatch, capsys
 
 
 def test_update_notice_leaves_an_undelivered_message_for_the_daemon(tmp_path, monkeypatch):
-    async def down(self, payload):
+    async def down(self, payload, png=None):
         return 503, 0.0
 
     async def no_wait(delay):

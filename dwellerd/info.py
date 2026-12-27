@@ -1,5 +1,5 @@
 """What the read-only Telegram commands answer: /status, /top, /logs,
-/history and /check.
+/history, /check and /graph, and the Logs and Check buttons.
 
 Everything here only looks. `/logs` reads nothing but what the config
 already watches: a name from the chat is matched against that list and never
@@ -24,6 +24,7 @@ from .logs.processor import _LEVEL_PATTERNS
 from .logs.redact import redact_secrets
 from .notify.telegram import esc, trunc
 from .report.sections import DockerSection
+from .summary import History, Picture
 from .top import top_processes
 
 log = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ _TEXT = {
         "history_usage": "Usage: <code>/history 24h</code> (30m, 12h, 7d)",
         "check_ok": "✅ Checked just now: all {n} fine",
         "check_bad": "Checked just now: {bad} of {n} not fine", "check_none": "No checks configured",
+        "check_gone": "There is nothing to check under <code>{name}</code> any more.",
         "check_failed": "the check itself failed", "more": "…and {n} more",
     },
     "ru": {
@@ -75,6 +77,7 @@ _TEXT = {
         "check_ok": "✅ Проверено сейчас: всё в норме ({n})",
         "check_bad": "Проверено сейчас: не в порядке {bad} из {n}",
         "check_none": "Проверки не настроены",
+        "check_gone": "Под именем <code>{name}</code> проверять больше нечего.",
         "check_failed": "сама проверка не сработала", "more": "…и ещё {n}",
     },
 }
@@ -126,6 +129,7 @@ class HostInfo:
         self.checks = checks
         self.lang = normalize_lang(cfg.telegram.lang)
         self.t = _TEXT[self.lang]
+        self.past = History(cfg, storage, self.checks)
 
     def _title(self, icon: str, name: str = "") -> str:
         # Several hosts can answer in one group, so always say which one.
@@ -355,3 +359,26 @@ class HostInfo:
                 for name, level, detail in bad
             ]),
         ])
+
+    async def recheck(self, name: str) -> str:
+        """The check behind one alert, now. Like /check, only an answer."""
+        t = self.t
+        check = next((
+            c for c in self.checks
+            if name == c.name or (hasattr(c, "run_multi") and name.startswith(f"{c.name}:"))
+        ), None)
+        rows = await self._run_check(check) if check is not None else []
+        # A check of many things: only the one the alert was about, unless
+        # the check as a whole does not work.
+        mine = [r for r in rows if r[0] == name] or [r for r in rows if r[0] == check.name]
+        if not mine:
+            return "\n".join([self._title("🩺"), t["check_gone"].format(name=esc(name))])
+        return "\n".join([self._title("🩺"), *(
+            f"{_ICON.get(level, '⚠️')} <code>{esc(found)}</code> — {esc(trunc(detail, 300))}"
+            for found, level, detail in mine
+        )])
+
+    # ── /graph ───────────────────────────────────────────────────────────
+
+    async def graph(self, args: list[str]) -> Picture:
+        return await self.past.graph(args)

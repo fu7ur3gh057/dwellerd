@@ -29,6 +29,7 @@ def render(answers: dict) -> str:
         "telegram:",
         f"  bot_token: {_q(a['bot_token'])}",
         f"  chat_id: {_q(a['chat_id'])}",
+        *([f"  topic: {a['topic']}              # a topic of that group"] if a.get("topic") else []),
         f"  lang: {a['lang']}                 # en | ru",
     ]
     if a.get("proxy"):
@@ -132,8 +133,8 @@ def render(answers: dict) -> str:
         "",
         "report:",
         f"  enabled: {str(a['report_enabled']).lower()}",
-        f"  interval: {a['report_interval']}       # seconds between status reports",
-        "  # interfaces: [eth0]    # limit the network line to these NICs",
+        f"  at: [{', '.join(_q(x) for x in a['report_at'])}]   # daily summaries, server time",
+        "  charts: true            # with pictures",
         "",
         "# Called every minute. The service behind the address (healthchecks.io,",
         "# Uptime Kuma, ...) tells you when the calls stop: the host is down.",

@@ -10,7 +10,9 @@ What it can do — and, deliberately, nothing more:
 
     buttons      🔕 Mute 1h / 8h   on any warn or crit alert and on new-error
                  👍 Got it         alerts; Got it only on crit
-    /status /top /logs /history /check    look at the host (see info.py)
+                 📜 Logs           on containers, services and new errors
+                 🔄 Check now      on alerts from a check
+    /status /top /logs /history /check /graph    look at the host (see info.py)
     /mute 2h [pattern]    silence alerts for a while; alone, list the mutes
     /unmute [pattern]     lift one mute, or all
     /help
@@ -43,12 +45,13 @@ log = logging.getLogger(__name__)
 _POLL_TIMEOUT = 25          # seconds Telegram holds a getUpdates open
 _MAX_BACKOFF = 60.0
 _CONFLICT_DELAY = 60.0
-_LOOK = ("status", "top", "logs", "history", "check")      # answered by HostInfo
+_LOOK = ("status", "top", "logs", "history", "graph", "check")      # answered by HostInfo
 
 _TEXT = {
     "en": {
         "denied": "Not allowed",
         "expired": "This button has expired",
+        "looking": "Looking…",
         "muted": "Muted {name} for {dur}",
         "muted_btn": "🔕 Muted until {until}",
         "acked": "Got it — no more reminders for {name}",
@@ -73,6 +76,7 @@ _TEXT = {
                 "/top — what is using cpu and memory\n"
                 "/logs <code>[name]</code> — last errors of a container or service\n"
                 "/history <code>[24h]</code> — what has happened\n"
+                "/graph <code>[cpu 7d]</code> — charts; also memory, disk, load, errors\n"
                 "/check — run every check now\n"
                 "/mute <code>2h [pattern]</code> — silence alerts; alone, list the mutes\n"
                 "/unmute <code>[pattern]</code> — lift a mute\n"
@@ -83,6 +87,7 @@ _TEXT = {
         "cmd_top": "What is using cpu and memory",
         "cmd_logs": "Last errors of a container or service",
         "cmd_history": "What has happened",
+        "cmd_graph": "Charts: cpu, memory, disks, errors",
         "cmd_check": "Run every check now",
         "cmd_mute": "Silence alerts, or list the mutes",
         "cmd_unmute": "Lift a mute",
@@ -91,6 +96,7 @@ _TEXT = {
     "ru": {
         "denied": "Нет доступа",
         "expired": "Эта кнопка устарела",
+        "looking": "Смотрю…",
         "muted": "Заглушено: {name} на {dur}",
         "muted_btn": "🔕 Тихо до {until}",
         "acked": "Принято — напоминаний про {name} больше не будет",
@@ -115,6 +121,7 @@ _TEXT = {
                 "/top — кто занимает CPU и память\n"
                 "/logs <code>[имя]</code> — последние ошибки контейнера или сервиса\n"
                 "/history <code>[24h]</code> — что случалось\n"
+                "/graph <code>[cpu 7d]</code> — графики; ещё memory, disk, load, errors\n"
                 "/check — запустить все проверки сейчас\n"
                 "/mute <code>2h [шаблон]</code> — заглушить алерты; без параметров — список\n"
                 "/unmute <code>[шаблон]</code> — снять заглушку\n"
@@ -126,6 +133,7 @@ _TEXT = {
         "cmd_top": "Кто занимает CPU и память",
         "cmd_logs": "Последние ошибки контейнера или сервиса",
         "cmd_history": "Что случалось",
+        "cmd_graph": "Графики: CPU, память, диски, ошибки",
         "cmd_check": "Запустить все проверки сейчас",
         "cmd_mute": "Заглушить алерты или показать заглушки",
         "cmd_unmute": "Снять заглушку",
@@ -143,11 +151,12 @@ def _until(ts: float) -> str:
 class Bot:
     def __init__(
         self, notifier, storage, *, chat_id: str, admins: list[str] | None = None,
-        lang: str = "en", info=None,
+        lang: str = "en", info=None, topic: int = 0,
     ) -> None:
         self.notifier = notifier
         self.storage = storage
         self.chat_id = str(chat_id)
+        self.topic = topic          # the only topic listened to, 0 = everywhere
         self.admins = {str(a) for a in (admins or [])}
         self.t = _TEXT[normalize_lang(lang)]
         self.lang = normalize_lang(lang)
@@ -254,17 +263,38 @@ class Bot:
             return
 
         data = str(cb.get("data") or "")
+        if data[:2] in ("l:", "c:"):
+            await self._look_button(cb_id, data)
+            return
         toast, label = await self._run_button(data)
         await self._answer(cb_id, toast)
         if label and message.get("message_id") is not None:
             # Swap the buttons for what happened, so the message shows it
-            # and cannot be pressed twice.
+            # and cannot be pressed twice. Looking stays possible.
+            rows = (message.get("reply_markup") or {}).get("inline_keyboard") or []
+            look = [b for row in rows for b in row
+                    if str(b.get("callback_data", ""))[:2] in ("l:", "c:")]
             await self.notifier.api_call("editMessageReplyMarkup", {
                 "chat_id": chat_id, "message_id": message["message_id"],
-                "reply_markup": {"inline_keyboard": [[
-                    {"text": label, "callback_data": "n"},
-                ]]},
+                "reply_markup": {"inline_keyboard": [
+                    [{"text": label, "callback_data": "n"}], *([look] if look else []),
+                ]},
             })
+
+    async def _look_button(self, cb_id: str, data: str) -> None:
+        """Logs and Check now: a new message with the answer. The buttons
+        stay, there may be a reason to look again."""
+        action, _, target = data.partition(":")
+        name = None
+        if target.isascii() and target.isdigit() and len(target) < 18:
+            name = await asyncio.to_thread(self.storage.target_name, int(target))
+        if name is None or self.info is None:
+            await self._answer(cb_id, self.t["expired"])
+            return
+        # At once: Telegram gives up on a button that takes long to answer.
+        await self._answer(cb_id, self.t["looking"])
+        await self._reply(
+            await (self._look("logs", [name]) if action == "l" else self._look("recheck", name)))
 
     async def _run_button(self, data: str) -> tuple[str, str]:
         """(toast, new button label) for one callback payload."""
@@ -325,10 +355,24 @@ class Bot:
             # Several hosts can share a group, each with its own bot.
             log.info("ignored a command addressed to @%s", addressee)
             return
+        # One group, a topic per company: a bare command is for the hosts of
+        # the topic it was written in. By name a bot can be asked anywhere.
+        thread = msg.get("message_thread_id") if msg.get("is_topic_message") else 0
+        if self.topic and not addressee and thread != self.topic:
+            return
         reply = await self.run_command(text)
         if reply:
-            # An answer is worthless later, so it is not kept for retries.
+            await self._reply(reply)
+
+    async def _reply(self, reply) -> None:
+        # An answer is worthless later, so it is not kept for retries.
+        if isinstance(reply, str):
             await self.notifier.send_text(reply, keep=False)
+        elif reply.png is None:
+            await self.notifier.send_text(reply.text, keep=False)
+        else:
+            await self.notifier.send_photo(
+                reply.png, reply.caption, text=reply.text, keep=False)
 
     async def _own_username(self) -> str:
         if not self.username:
@@ -336,7 +380,8 @@ class Bot:
             self.username = str((body.get("result") or {}).get("username") or "").lower()
         return self.username
 
-    async def run_command(self, text: str) -> str | None:
+    async def run_command(self, text: str):
+        """The answer: text, a Picture, or None for what is not a command."""
         head, *tail = text.split(maxsplit=1)
         rest = tail[0] if tail else ""
         command = head[1:].split("@", 1)[0].lower()
@@ -350,11 +395,13 @@ class Bot:
         }.get(command)
         return await handler(args) if handler else None
 
-    async def _look(self, command: str, args: list[str]) -> str:
+    async def _look(self, command: str, args):
         # Some of these take seconds; show that something is happening.
-        await self.notifier.api_call(
-            "sendChatAction", {"chat_id": self.chat_id, "action": "typing"},
-        )
+        payload = {"chat_id": self.chat_id,
+                   "action": "upload_photo" if command == "graph" else "typing"}
+        if self.topic:
+            payload["message_thread_id"] = self.topic
+        await self.notifier.api_call("sendChatAction", payload)
         try:
             return await getattr(self.info, command)(args)
         except Exception:

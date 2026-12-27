@@ -297,3 +297,77 @@ def test_prune_forgets_old_targets_but_never_inside_a_week(store):
         store._c.commit()
     store.prune(retention_days=1, max_rows=100)
     assert store.target_name(mid) == "mid"
+
+
+# ── readings and counts for the charts ───────────────────────────────────
+
+
+def fresh(tmp_path):
+    s = Storage(tmp_path / "metrics.sqlite")
+    s.connect()
+    return s
+
+
+def test_a_minute_keeps_its_highest_reading(tmp_path):
+    s = fresh(tmp_path)
+    for ts, value in ((600, 5), (610, 90), (659, 7), (660, 1)):
+        s.record_metric("cpu", value, ts)
+    s.record_metric("memory", 50, 600)
+    assert s.metric_points("cpu", 0, 1000) == [(600.0, 90.0), (660.0, 1.0)]
+    s.close()
+
+
+def test_thinning_keeps_the_peak_with_its_time_and_the_latest(tmp_path):
+    s = fresh(tmp_path)
+    for i in range(100):
+        s.record_metric("cpu", 99 if i == 37 else 10 - i / 100, i * 60)
+    points = s.metric_points("cpu", 0, 6000, step=600)
+    assert len(points) <= 11
+    assert (37 * 60.0, 99.0) in points and points[-1][0] == 99 * 60
+    assert points == sorted(points)
+    s.close()
+
+
+def test_readings_outside_the_window_do_not_show(tmp_path):
+    s = fresh(tmp_path)
+    for ts in (60, 600, 6000):
+        s.record_metric("cpu", ts, ts)
+    assert s.metric_points("cpu", 120, 700) == [(600.0, 600.0)]
+    assert s.metric_points("nothing", 0, 9999) == []
+    assert s.metric_last("cpu", 120, 700) == (600.0, 600.0)
+    assert s.metric_last("cpu", 6100, 9000) is None
+    assert s.metric_near("cpu", 580, 100) == 600 and s.metric_near("cpu", 300, 100) is None
+    s.close()
+
+
+def test_a_month_of_readings_survives_a_short_log_retention(tmp_path):
+    s = fresh(tmp_path)
+    now = time.time()
+    for days in (40, 20, 0):
+        s.record_metric("cpu", days, now - days * 86400)
+    s.prune(1, 1000)
+    assert [v for _, v in s.metric_points("cpu", 0, now)] == [20, 0]
+    s.close()
+
+
+def test_error_lines_are_counted_per_step(tmp_path):
+    s = fresh(tmp_path)
+    for i, ts in enumerate((90, 100, 159, 160, 400)):
+        s.record_log("app" if i else "db", f"e{i}", f"s{i}", ts)
+    assert s.log_counts(100, 60) == {0: 2, 1: 1, 5: 1}
+    assert s.log_counts(1000, 60) == {}
+    assert s.log_top_source(0) == "app" and s.log_top_source(1000) == ""
+    s.close()
+
+
+def test_a_database_from_before_the_charts_gets_the_new_table(tmp_path):
+    import sqlite3
+    s = fresh(tmp_path)
+    s.record_alert("cpu", "crit", "cpu", "x")
+    s.close()
+    with sqlite3.connect(tmp_path / "metrics.sqlite") as c:
+        c.execute("DROP TABLE metrics")
+    s = fresh(tmp_path)
+    s.record_metric("cpu", 1)
+    assert len(s.alerts_since(0)) == 1 and s.metric_last("cpu", 0)[1] == 1
+    s.close()

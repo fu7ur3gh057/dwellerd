@@ -78,3 +78,22 @@ def test_new_sections_have_defaults_and_shorthands():
     assert cfg.heartbeat.interval == 10        # not faster than this
     assert cfg.checks.disk_forecast == 12 and cfg.checks.certs.warn_days == 30
     assert parse({"checks": {"disk_forecast": True}}).checks.disk_forecast == 48
+
+
+def test_summaries_replace_the_old_default_report():
+    nine, twenty_one = 9 * 60, 21 * 60
+    # What the wizard used to write counts as "nobody chose anything".
+    for raw in ({}, {"interval": 10800}, {"enabled": True, "at": None}, {"at": []}):
+        assert parse({"report": raw}).report.at == [nine, twenty_one]
+    # An interval someone did choose keeps working as before.
+    assert parse({"report": {"interval": 3600}}).report.at == []
+    assert parse({"report": {"interval": 3600, "at": ["08:00"]}}).report.at == [480]
+
+
+def test_summary_times_in_every_spelling():
+    import yaml
+    for text in ('at: ["21:00", "09:00", "09:00"]', "at: [09:00, 21:00]"):
+        assert parse({"report": yaml.safe_load(text)}).report.at == [540, 1260]
+    assert parse({"report": yaml.safe_load("at: 21:00")}).report.at == [1260]
+    assert parse({"report": {"at": ["25:00", "x", True, "07:05"]}}).report.at == [425]
+    assert parse({"report": {"charts": False}}).report.charts is False

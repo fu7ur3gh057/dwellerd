@@ -21,7 +21,7 @@ from .config import parse_clock
 
 _TOP = {"telegram", "hostname", "checks", "alerts", "logs", "report", "db_path",
         "heartbeat"}
-_TELEGRAM = {"bot_token", "chat_id", "lang", "proxy", "interactive", "admins"}
+_TELEGRAM = {"bot_token", "chat_id", "topic", "lang", "proxy", "interactive", "admins"}
 _CHECKS = {"interval", "cpu", "memory", "swap", "load", "disks", "http",
            "systemd", "docker", "inodes", "disk_forecast", "certs"}
 _CERTS = {"enabled", "warn_days", "crit_days", "hosts"}
@@ -36,7 +36,7 @@ _LOGS = {"enabled", "notify", "level", "digest_interval", "retention_days",
          "max_rows", "sources"}
 _SOURCE = {"type", "name", "pattern", "path", "unit", "container", "compose",
            "service"}
-_REPORT = {"enabled", "interval", "disks", "interfaces"}
+_REPORT = {"enabled", "at", "interval", "charts", "disks", "interfaces"}
 
 _SOURCE_TYPES = {"file", "journal", "docker_container", "docker"}
 _LEVELS = {"all", "info", "warn", "error"}
@@ -350,6 +350,11 @@ def validate(raw) -> list[Problem]:
                    "— falls back to en")
 
         if tg is not None:
+            topic = tg.get("topic")
+            if topic is not None and (isinstance(topic, bool) or not isinstance(topic, int)
+                                      or topic < 0):
+                r.error("telegram.topic", "expected the number of a topic "
+                        "(`dwellerd chat <link to the topic>` fills it in)")
             admins = tg.get("admins")
             if admins is not None and not isinstance(admins, list):
                 r.error("telegram.admins", "expected a list of Telegram user ids")
@@ -375,6 +380,15 @@ def validate(raw) -> list[Problem]:
         report = _section(r, "report", raw.get("report"), _REPORT)
         if report and "interval" in report:
             _number(r, "report.interval", report["interval"], positive=True)
+        if report and report.get("at") is not None:
+            at = report["at"] if isinstance(report["at"], list) else [report["at"]]
+            for value in at:
+                if parse_clock(value) is None:
+                    r.error("report.at", f"expected times like \"09:00\", got {value!r}")
+            if not at:
+                r.error("report.at", "the list is empty (`enabled: false` turns it off)")
+            elif "interval" in report:
+                r.warn("report.interval", "ignored, because `at` is set")
     except Exception as e:      # pragma: no cover - the safety net
         r.error("", f"validation itself failed: {type(e).__name__}: {e}")
     return r.items

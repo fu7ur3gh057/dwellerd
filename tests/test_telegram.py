@@ -224,14 +224,26 @@ def buttons(markup):
 def test_a_crit_alert_gets_mute_and_ack_buttons():
     markup = live().alert_markup(alert("disk", "crit", target_id=7))
     assert buttons(markup) == [
+        [("🔄 Check now", "c:7")],
         [("🔕 Mute 1h", "m:7:60"), ("🔕 Mute 8h", "m:7:480")],
         [("👍 Got it", "a:7")],
     ]
 
 
-def test_a_warn_alert_gets_mute_buttons_only():
+def test_a_warn_alert_has_nothing_to_acknowledge():
     markup = live().alert_markup(alert("disk", "warn", target_id=7))
-    assert buttons(markup) == [[("🔕 Mute 1h", "m:7:60"), ("🔕 Mute 8h", "m:7:480")]]
+    assert buttons(markup) == [
+        [("🔄 Check now", "c:7")], [("🔕 Mute 1h", "m:7:60"), ("🔕 Mute 8h", "m:7:480")]]
+
+
+@pytest.mark.parametrize("name, kind, logs", [
+    ("docker:app", "docker", True), ("unit-nginx", "systemd", True),
+    ("docker", "docker", False), ("docker:compose:/srv/c.yaml", "docker", False),
+    ("cpu", "cpu", False), ("http-site", "http", False),
+])
+def test_the_logs_button_is_only_where_there_is_a_log(name, kind, logs):
+    first = buttons(live().alert_markup(alert(name, "crit", kind, target_id=7)))[0]
+    assert first == [("📜 Logs", "l:7")] * logs + [("🔄 Check now", "c:7")]
 
 
 def test_recoveries_get_no_buttons():
@@ -246,7 +258,8 @@ def test_no_buttons_when_not_interactive_or_without_a_target():
 
 def test_russian_buttons():
     markup = live("ru").alert_markup(alert("disk", "crit", target_id=7))
-    assert buttons(markup)[1] == [("👍 Принял", "a:7")]
+    assert buttons(markup)[0] == [("🔄 Проверить", "c:7")]
+    assert buttons(markup)[2] == [("👍 Принял", "a:7")]
 
 
 async def test_buttons_travel_with_the_message_and_groups_have_none(monkeypatch):
@@ -257,10 +270,11 @@ async def test_buttons_travel_with_the_message_and_groups_have_none(monkeypatch)
     await n.send_alert(alert("disk", "ok", target_id=7))
     await n.send_group([alert("a", target_id=1), alert("b", target_id=2)])
     await n.send_log_first("nginx", "boom", target_id=9)
-    assert cap.payloads[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "m:7:60"
+    assert cap.payloads[0]["reply_markup"]["inline_keyboard"][1][0]["callback_data"] == "m:7:60"
     assert "reply_markup" not in cap.payloads[1]
     assert "reply_markup" not in cap.payloads[2]
     assert buttons(cap.payloads[3]["reply_markup"]) == [
+        [("📜 Logs", "l:9")],
         [("🔕 Mute 1h", "m:9:60"), ("🔕 Mute 8h", "m:9:480")]]
 
 

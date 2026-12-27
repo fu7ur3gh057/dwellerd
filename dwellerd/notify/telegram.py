@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 
 import httpx
@@ -26,6 +27,7 @@ _LEVEL_ICON = {"ok": "✅", "warn": "🟡", "crit": "🔴"}
 
 # Telegram hard-limits a message to 4096 characters.
 _MAX_LEN = 4000
+_MAX_CAPTION = 1000         # and the text under a picture to 1024
 
 _LABELS = {
     "en": {
@@ -54,6 +56,8 @@ _LABELS = {
         "btn_mute1": "🔕 Mute 1h",
         "btn_mute8": "🔕 Mute 8h",
         "btn_ack": "👍 Got it",
+        "btn_logs": "📜 Logs",
+        "btn_check": "🔄 Check now",
     },
     "ru": {
         "startup": "Мониторинг запущен",
@@ -81,6 +85,8 @@ _LABELS = {
         "btn_mute1": "🔕 Тихо 1ч",
         "btn_mute8": "🔕 Тихо 8ч",
         "btn_ack": "👍 Принял",
+        "btn_logs": "📜 Логи",
+        "btn_check": "🔄 Проверить",
     },
 }
 
@@ -246,9 +252,11 @@ class TelegramNotifier:
     def __init__(
         self, bot_token: str, chat_id: str, lang: str = "en",
         proxy: str = "", hostname: str = "", interactive: bool = False, outbox=None,
+        topic: int = 0,
     ) -> None:
         self.token = bot_token
         self.chat_id = chat_id
+        self.topic = topic          # message_thread_id, 0 = the chat itself
         self.lang = normalize_lang(lang)
         self.proxy = proxy or None
         self.hostname = hostname
@@ -349,15 +357,23 @@ class TelegramNotifier:
         return self._with_footer("\n".join(parts))
 
     # ── buttons ──────────────────────────────────────────────────────────
-    # callback_data is `a:<id>` (acknowledge) or `m:<id>:<minutes>` (mute);
+    # callback_data is `a:<id>` (acknowledge), `m:<id>:<minutes>` (mute),
+    # `l:<id>` (show the log) or `c:<id>` (check again);
     # <id> is a row in the `targets` table, because the alert name itself
     # can be longer than Telegram's 64-byte limit. See bot.py.
 
-    def mute_markup(self, target_id: int, ack: bool = False) -> dict | None:
+    def mute_markup(
+        self, target_id: int, ack: bool = False, logs: bool = False, check: bool = False,
+    ) -> dict | None:
         if not (self.interactive and target_id):
             return None
         labels = _LABELS[self.lang]
-        rows = [[
+        look = [
+            {"text": labels[f"btn_{name}"], "callback_data": f"{name[0]}:{target_id}"}
+            for name, wanted in (("logs", logs), ("check", check)) if wanted
+        ]
+        rows = [look] if look else []
+        rows += [[
             {"text": labels["btn_mute1"], "callback_data": f"m:{target_id}:60"},
             {"text": labels["btn_mute8"], "callback_data": f"m:{target_id}:480"},
         ]]
@@ -371,7 +387,13 @@ class TelegramNotifier:
         have to mean "all of them")."""
         if alert.level not in ("warn", "crit"):
             return None
-        return self.mute_markup(alert.target_id, ack=alert.level == "crit")
+        return self.mute_markup(
+            alert.target_id, ack=alert.level == "crit", check=True,
+            # Only what has a log of its own. A bare "docker" is the daemon.
+            logs=alert.kind == "systemd" or (
+                alert.kind == "docker" and ":" in alert.check
+                and ":compose:" not in alert.check),
+        )
 
     # ── raw Bot API ──────────────────────────────────────────────────────
 
@@ -456,23 +478,75 @@ class TelegramNotifier:
     ) -> bool:
         return await self.send_text(
             self.render_log_first(source, sample), silent=silent,
-            reply_markup=self.mute_markup(target_id),
+            reply_markup=self.mute_markup(target_id, logs=True),
         )
 
     async def send_log_digest(
         self, items: list[dict], period: str = "", silent: bool = False,
+        png: bytes | None = None,
     ) -> bool:
-        return await self.send_text(self.render_log_digest(items, period), silent=silent)
+        text = self.render_log_digest(items, period)
+        if png is None:
+            return await self.send_text(text, silent=silent)
+        caption = text if len(text) <= _MAX_CAPTION else self.render_digest_caption(items)
+        return await self.send_photo(png, caption, text=text, silent=silent)
 
-    async def _post(self, payload: dict) -> tuple[int, float]:
-        """One sendMessage. Returns (status, seconds to wait before trying
-        again); status 0 means the network failed."""
-        kwargs: dict = {"timeout": 15}
+    def render_digest_caption(self, items: list[dict]) -> str:
+        """The digest in the little room under a picture: the most frequent
+        errors, one line each, and how many more there are."""
+        labels = _LABELS[self.lang]
+        head, footer = f"📜 <b>{labels['log_digest']}</b>", self._footer()
+        room = _MAX_CAPTION - len(head) - len(footer) - 60
+        lines: list[str] = []
+        for item in items:
+            sample = " ".join(str(item["sample"]).split())
+            line = (f"<b>{item['count']}×</b> <code>{esc(trunc(item['source'], 40))}</code> "
+                    f"{esc(trunc(sample, 100))}")
+            room -= len(line) + 1
+            if room < 0:
+                break
+            lines.append(line)
+        if len(lines) < len(items):
+            lines.append(labels["more"].format(n=len(items) - len(lines)))
+        return self._with_footer("\n".join([head, "", *lines]))
+
+    async def send_photo(
+        self, png: bytes, caption: str, text: str = "", silent: bool = False,
+        keep: bool = True,
+    ) -> bool:
+        """Send a picture. If Telegram does not take it, `text` (by default
+        the caption) goes out as an ordinary message, or into the outbox."""
+        payload = self._payload(caption, silent, None)
+        payload["caption"] = payload.pop("text")
+        del payload["disable_web_page_preview"]
+        for attempt in range(2):
+            status, wait = await self._post(payload, png)
+            if status == 200:
+                return True
+            if status not in (0, 429) and status < 500:
+                break                   # it will not like this picture later either
+            if attempt == 0:
+                await asyncio.sleep(min(wait, 30) or 1)
+        return await self.send_text(text or caption, silent=silent, keep=keep)
+
+    async def _post(self, payload: dict, png: bytes | None = None) -> tuple[int, float]:
+        """One sendMessage, or sendPhoto with a picture. Returns (status,
+        seconds to wait before trying again); status 0 means the network
+        failed."""
+        kwargs: dict = {"timeout": 15 if png is None else 60}
         if self.proxy:
             kwargs["proxy"] = self.proxy
         try:
             async with httpx.AsyncClient(**kwargs) as client:
-                response = await client.post(self.url, json=payload)
+                if png is None:
+                    response = await client.post(self.url, json=payload)
+                else:
+                    response = await client.post(
+                        self.url.replace("/sendMessage", "/sendPhoto"),
+                        data={k: json.dumps(v) if isinstance(v, bool) else str(v)
+                              for k, v in payload.items()},
+                        files={"photo": ("chart.png", png, "image/png")},
+                    )
         except Exception as e:
             log.warning("telegram send failed (%s)", type(e).__name__)
             return 0, 0.0
@@ -486,6 +560,14 @@ class TelegramNotifier:
             except Exception:
                 pass
             return 429, retry_after
+        if (response.status_code == 400 and "message_thread_id" in payload
+                and re.search(r"thread|topic", response.text, re.I)):
+            # The topic was deleted or closed. An alert in the wrong place
+            # is better than none.
+            log.error("telegram: topic %s does not take messages, sending to the "
+                      "group itself: %s", self.topic, trunc(response.text, 200))
+            return await self._post(
+                {k: v for k, v in payload.items() if k != "message_thread_id"}, png)
         if response.status_code != 200:
             log.error("telegram send failed: %s %s",
                       response.status_code, trunc(response.text, 300))
@@ -498,6 +580,8 @@ class TelegramNotifier:
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
         }
+        if self.topic:
+            payload["message_thread_id"] = self.topic
         if silent:
             payload["disable_notification"] = True
         if reply_markup:

@@ -29,8 +29,9 @@ starts telling you when something is wrong.
 | **Docker containers** | a container exits, restarts, goes unhealthy, or disappears — one alert per container |
 | **Logs** | a *new kind* of error line appears in a file, a journal unit, or a container |
 
-Plus a periodic report — the "everything is still fine, here is what the
-box looks like" message you actually want when nothing has fired for hours.
+Plus a [summary with charts](#summaries-and-charts) every morning and evening —
+the "everything is still fine, here is what the box looks like" message you
+actually want when nothing has fired for hours.
 
 ## Quick start
 
@@ -122,16 +123,37 @@ There is also a burst cap: more than five *new* kinds of error inside five
 minutes and the rest roll into the digest instead of firing instantly. They
 are still captured and still counted — only the instant alert is held back.
 
+### Summaries and charts
+
+Twice a day, at 09:00 and 21:00 server time (`report.at`), a picture with cpu,
+memory and disks for the last 24 hours. Problems run through all of them as red
+bands, so you can see what coincided with what. A gap in a line means nothing
+was measured. Under it: what broke and for how long, how much the disks grew,
+certificates that expire within 30 days, and the number of error lines.
+
+The hourly error digest comes with a chart too: error lines per hour. And at
+any time: `/graph`, `/graph cpu 7d`, `/graph errors`.
+
+Readings are kept for a month, one per minute. They are collected from the
+moment this version is installed, so the first full chart takes a day.
+`report.charts: false` leaves only the text. If a picture cannot be drawn or
+sent, the text goes out instead.
+
+A config with `report.interval: 10800`, which the wizard used to write, now
+gets the two summaries. Any other interval keeps the text report it asked for.
+
 ### Buttons and commands
 
 Under every warning and critical alert, and every new-error alert:
 
 ```
+[ 📜 Logs ] [ 🔄 Check now ]       ← Logs on containers, services, new errors
 [ 🔕 Mute 1h ] [ 🔕 Mute 8h ]
 [ 👍 Got it ]                      ← crit only
 ```
 
-A button mutes exactly that alert (`docker:app`, `disk-root`, `log:nginx`)
+**Logs** and **Check now** answer with a new message about exactly that
+container or check, and can be pressed again. A mute button mutes exactly that alert (`docker:app`, `disk-root`, `log:nginx`)
 and swaps itself for "🔕 Muted until 15:30" so it cannot be pressed twice.
 **Got it** acknowledges the problem: no more reminders for it. The
 acknowledgement ends with the episode — a recovery, or an escalation from
@@ -144,6 +166,7 @@ Commands, from the configured chat:
 /top                  what is using cpu and memory, containers included
 /logs [name]          last errors of a container, unit or log source
 /history [24h]        what has happened
+/graph [cpu 7d]       charts: cpu, memory, disk, load, swap, errors
 /check                run every check now
 /mute 2h [pattern]    silence alerts (default: everything); alone, list mutes
 /unmute [pattern]     lift one mute, or all
@@ -178,6 +201,29 @@ only looks.
   alerts still go out.
 - `telegram.interactive: false` turns all of this off: no polling, no
   buttons, no commands.
+
+### One group, a topic per company
+
+Hosts of several companies fit into one group with topics turned on: each
+topic gets the alerts, summaries and answers of its own hosts, and its own
+notification settings.
+
+1. Create a group, turn on **Topics**, create a topic for each company.
+2. Add the bots, as admins: otherwise Telegram shows them only `/status@bot`.
+3. Copy the link to the topic and, on every host of that company:
+
+```bash
+sudo dwellerd chat https://t.me/c/1234567890/12
+```
+
+It sends a test message there and only then changes `chat_id` and `topic` in the
+config and reloads the service. A plain chat id works too. The wizard accepts
+the same link.
+
+A bare `/status` is answered by the hosts of the topic it is written in,
+`/status@that_bot` by one host. If a topic is deleted, messages go to the group
+itself. Everybody in a group can read all of its topics: Telegram has no
+access rules for them.
 
 ### Muting from the shell
 
@@ -224,7 +270,8 @@ stop. Set its period to 1 minute and its grace time to about 5.
 
 A message that cannot be delivered is kept in the database and sent, in
 order, when Telegram answers again, marked with the time it is from. Up to
-200 messages, for up to 3 days. Periodic reports are not kept.
+200 messages, for up to 3 days. A summary is kept as text; the report every
+`interval` seconds is not kept.
 
 ## Configuration
 
@@ -279,7 +326,8 @@ alerts:
 
 report:
   enabled: true
-  interval: 10800
+  at: ["09:00", "21:00"]          # daily summaries, server time
+  charts: true
 ```
 
 Set any percentage check to `false` to turn it off: `cpu: false`.
@@ -311,11 +359,12 @@ dwellerd run         run in the foreground (what systemd invokes)
 dwellerd check       run every check once, print a table, exit
                      exit code: 0 all ok, 1 a warning, 2 something critical
 dwellerd test        send a test alert to the configured chat
-dwellerd report      build the periodic report now (--print to see it locally)
+dwellerd report      build the summary now and send it (--print to see it locally)
 dwellerd config      show the resolved configuration (--validate to lint it)
 dwellerd mute 2h     silence alerts for a while: dwellerd mute <duration> [pattern]
 dwellerd unmute      lift one mute, or all of them
 dwellerd mutes       list active mutes
+dwellerd chat        move to another chat or topic: dwellerd chat <link>
 ```
 
 Most of these are also make targets: `make check`, `make test-alert`,
@@ -403,10 +452,15 @@ dwellerd/
 ├── gate.py           confirmation, hysteresis, reminders — pure functions
 ├── bot.py            Telegram buttons and /commands: long-poll, authorise, act
 ├── info.py           what /status, /top, /logs, /history and /check answer
+├── summary.py        daily summaries and /graph: history -> picture + caption
+├── charts.py         draws the pictures, in a process of its own
+├── fonts/            Inter (SIL Open Font License), with Cyrillic
 ├── validate.py       config linting, shared by `config --validate` and reload
+├── topic.py          links to topics, and changing the chat in the config
 ├── duration.py       "2h" / "1h30m" for the CLI
 ├── top.py            the processes behind a cpu / memory / load / swap alert
-├── storage.py        SQLite: check_state, alerts, mutes, meta, outbox, samples, logs
+├── storage.py        SQLite: check_state, alerts, mutes, meta, outbox, samples,
+│                     metrics, logs
 ├── i18n.py           date and duration formatting, en + ru
 ├── checks/
 │   ├── base.py       Result + the shared ok/warn/crit ladder
@@ -423,7 +477,7 @@ dwellerd/
 │   ├── telegram.py   sendMessage, per-(kind, level) templates, retry on 429,
 │   │                 grouped messages, silent delivery
 │   └── batcher.py    collects simultaneous alerts into one message
-├── report/           the periodic digest and its sections
+├── report/           the text report for `report.interval`
 └── wizard/           the interactive setup: probe the host, ask, write YAML
 ```
 

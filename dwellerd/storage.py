@@ -87,6 +87,14 @@ CREATE TABLE IF NOT EXISTS samples (
 );
 CREATE INDEX IF NOT EXISTS idx_samples_name_ts ON samples(name, ts);
 
+-- Readings for the charts: the highest one of every minute.
+CREATE TABLE IF NOT EXISTS metrics (
+    name  TEXT NOT NULL,
+    ts    INTEGER NOT NULL,
+    value REAL NOT NULL,
+    PRIMARY KEY (name, ts)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS log_signatures (
     sig        TEXT PRIMARY KEY,
     source     TEXT NOT NULL,
@@ -327,18 +335,20 @@ class Storage:
 
     # ── alerts ───────────────────────────────────────────────────────────
 
-    def record_alert(self, name: str, level: str, kind: str, detail: str) -> None:
+    def record_alert(
+        self, name: str, level: str, kind: str, detail: str, ts: float | None = None,
+    ) -> None:
         with self._lock:
             self._c.execute(
                 "INSERT INTO alerts (ts, name, level, kind, detail) VALUES (?,?,?,?,?)",
-                (time.time(), name, level, kind, detail),
+                (time.time() if ts is None else ts, name, level, kind, detail),
             )
             self._c.commit()
 
     def alerts_since(self, ts: float, limit: int = 50) -> list[dict]:
         with self._lock:
             rows = self._c.execute(
-                "SELECT * FROM alerts WHERE ts >= ? ORDER BY ts DESC LIMIT ?",
+                "SELECT * FROM alerts WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT ?",
                 (ts, limit),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -391,6 +401,59 @@ class Storage:
             ).fetchall()
             self._c.commit()
         return [(r["ts"], r["value"]) for r in rows]
+
+    # ── metrics ──────────────────────────────────────────────────────────
+
+    def record_metric(self, name: str, value: float, ts: float | None = None) -> None:
+        minute = int((time.time() if ts is None else ts) // 60) * 60
+        with self._lock:
+            self._c.execute(
+                "INSERT INTO metrics (name, ts, value) VALUES (?,?,?) "
+                "ON CONFLICT(name, ts) DO UPDATE SET value = max(value, excluded.value)",
+                (name, minute, float(value)),
+            )
+            self._c.commit()
+
+    def metric_points(
+        self, name: str, since: float, until: float, step: float = 60.0,
+    ) -> list[tuple[float, float]]:
+        """Readings oldest first, thinned to the highest one per `step`
+        seconds, so that a peak never disappears. The latest is always there."""
+        step = max(60.0, step)
+        with self._lock:
+            # SQLite takes the bare `ts` from the row that has the max().
+            rows = self._c.execute(
+                "SELECT ts, max(value) AS value FROM metrics "
+                "WHERE name = ? AND ts >= ? AND ts <= ? "
+                "GROUP BY CAST((ts - ?) / ? AS INTEGER) ORDER BY ts",
+                (name, since, until, since, step),
+            ).fetchall()
+        points = [(float(r["ts"]), r["value"]) for r in rows]
+        last = self.metric_last(name, since, until)
+        if last is not None and points and last[0] > points[-1][0]:
+            points.append(last)
+        return points
+
+    def metric_last(
+        self, name: str, since: float, until: float | None = None,
+    ) -> tuple[float, float] | None:
+        with self._lock:
+            row = self._c.execute(
+                "SELECT ts, value FROM metrics WHERE name = ? AND ts >= ? AND ts <= ? "
+                "ORDER BY ts DESC LIMIT 1",
+                (name, since, time.time() if until is None else until),
+            ).fetchone()
+        return (float(row["ts"]), row["value"]) if row else None
+
+    def metric_near(self, name: str, at: float, within: float) -> float | None:
+        """The reading closest to `at`, if there is one that close."""
+        with self._lock:
+            row = self._c.execute(
+                "SELECT value FROM metrics WHERE name = ? AND ts BETWEEN ? AND ? "
+                "ORDER BY abs(ts - ?) LIMIT 1",
+                (name, at - within, at + within, at),
+            ).fetchone()
+        return row["value"] if row else None
 
     # ── mutes ────────────────────────────────────────────────────────────
     # A mute is a glob over alert names ("cpu", "docker:*", "log:*", "*")
@@ -511,6 +574,24 @@ class Storage:
             ).fetchone()
         return int(row["n"]) if row else 0
 
+    def log_counts(self, since: float, step: float) -> dict[int, int]:
+        """Lines per `step` seconds from `since`: {step number: count}."""
+        with self._lock:
+            rows = self._c.execute(
+                "SELECT CAST((ts - ?) / ? AS INTEGER) AS i, COUNT(*) AS n "
+                "FROM log_events WHERE ts >= ? GROUP BY i",
+                (since, step, since),
+            ).fetchall()
+        return {r["i"]: r["n"] for r in rows}
+
+    def log_top_source(self, since: float) -> str:
+        with self._lock:
+            row = self._c.execute(
+                "SELECT source FROM log_events WHERE ts >= ? GROUP BY source "
+                "ORDER BY COUNT(*) DESC, source LIMIT 1", (since,),
+            ).fetchone()
+        return row["source"] if row else ""
+
     # ── retention ────────────────────────────────────────────────────────
 
     def prune(self, retention_days: int, max_rows: int) -> tuple[int, int]:
@@ -545,6 +626,12 @@ class Storage:
                 (cutoff,),
             )
             self._c.execute("DELETE FROM alerts WHERE ts < ?", (cutoff,))
+            # At least a month, whatever the log retention is: that is how
+            # far back /graph goes, and it is a few megabytes.
+            self._c.execute(
+                "DELETE FROM metrics WHERE ts < ?",
+                (time.time() - max(retention_days, 31) * 86400,),
+            )
             # Buttons on a message older than this answer "expired". Never
             # shorter than a week, whatever the log retention is.
             self._c.execute(

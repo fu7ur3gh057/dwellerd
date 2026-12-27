@@ -38,6 +38,19 @@ git config --system --add safe.directory '*'
 step "remote.sh installs, configures and enables updates on a bare host"
 expect /src/tests/e2e/wizard.exp "${SETUP[@]}"
 systemctl is-active --quiet dwellerd
+
+step "the service user can draw charts, and the summary has something to say"
+grep -q 'at: \["09:00", "21:00"\]' /etc/dwellerd/config.yaml
+cat > /tmp/draw.py <<'PY'
+import asyncio
+from dwellerd.summary import draw
+png = asyncio.run(draw({"kind": "errors", "title": "t", "subtitle": "s",
+                        "counts": [[0, 1], [60, 5]], "step": 60}))
+assert png and png.startswith(b"\x89PNG"), png
+PY
+(cd $INSTALLED && runuser -u dwellerd -- env PYTHONPATH=$INSTALLED .venv/bin/python /tmp/draw.py)
+dwellerd report --print > /tmp/report
+grep -q "GB free" /tmp/report || { cat /tmp/report; fail "no summary"; }
 systemctl is-active --quiet dwellerd-update.timer
 systemctl is-enabled --quiet dwellerd-update.timer
 [ "$(stat -c '%U:%G %a' /etc/dwellerd/config.yaml)" = "root:dwellerd 640" ]
