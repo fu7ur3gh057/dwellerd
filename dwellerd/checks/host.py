@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import time
 
 import psutil
 
@@ -16,11 +17,19 @@ class CpuCheck:
     def __init__(self, name: str, interval: float, warn: float, crit: float) -> None:
         self.name, self.interval = name, interval
         self.warn, self.crit = float(warn), float(crit)
+        self._last = 0.0
 
     async def run(self) -> Result:
-        # psutil.cpu_percent(None) is non-blocking and reports usage since
-        # the previous call — which is exactly one check interval.
-        pct = await asyncio.to_thread(psutil.cpu_percent, None)
+        # cpu_percent(None) reports usage since the previous call *from the
+        # same thread*, so it must not go through to_thread: another worker
+        # would answer 0% or cover some other period. It does not block.
+        now = time.monotonic()
+        fresh = not self._last or now - self._last < 1
+        self._last = now
+        pct = psutil.cpu_percent(None)
+        if fresh:
+            # Nothing to compare with yet, or too little: measure now.
+            pct = await asyncio.to_thread(psutil.cpu_percent, 0.5)
         return by_threshold(
             pct=pct, warn=self.warn, crit=self.crit, kind="cpu", label="CPU",
         )

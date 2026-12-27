@@ -10,11 +10,11 @@ What it can do — and, deliberately, nothing more:
 
     buttons      🔕 Mute 1h / 8h   on any warn or crit alert and on new-error
                  👍 Got it         alerts; Got it only on crit
-    /mute 2h [pattern]    silence alerts for a while
+    /status /top /logs /history /check    look at the host (see info.py)
+    /mute 2h [pattern]    silence alerts for a while; alone, list the mutes
     /unmute [pattern]     lift one mute, or all
-    /mutes                what is muted, and until when
-    /ack <check>          stop reminding me about this problem
     /help
+    /mutes, /ack <check>  still work, but the menu leaves them out
 
 Safety rules, because this is a way to change the daemon's behaviour from
 the network:
@@ -24,8 +24,8 @@ the network:
   - `telegram.admins` narrows that to specific user ids, for group chats.
   - Backlog is skipped at startup. A button pressed while the daemon was
     down is not replayed minutes or hours later.
-  - It acts on the daemon's own state (mutes, acknowledgements). It cannot
-    run commands on the host.
+  - It changes only the daemon's own state (mutes, acknowledgements). On the
+    host it can look at what the config watches, and touch nothing.
 """
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ log = logging.getLogger(__name__)
 _POLL_TIMEOUT = 25          # seconds Telegram holds a getUpdates open
 _MAX_BACKOFF = 60.0
 _CONFLICT_DELAY = 60.0
+_LOOK = ("status", "top", "logs", "history", "check")      # answered by HostInfo
 
 _TEXT = {
     "en": {
@@ -68,16 +69,23 @@ _TEXT = {
         "mutes_head": "🔕 Active mutes:",
         "mutes_row": "<code>{pattern}</code> — until {until} ({left} left)",
         "help": "<b>Dwellerd</b>\n"
-                "/mute <code>2h [pattern]</code> — silence alerts\n"
+                "/status — how the host is doing\n"
+                "/top — what is using cpu and memory\n"
+                "/logs <code>[name]</code> — last errors of a container or service\n"
+                "/history <code>[24h]</code> — what has happened\n"
+                "/check — run every check now\n"
+                "/mute <code>2h [pattern]</code> — silence alerts; alone, list the mutes\n"
                 "/unmute <code>[pattern]</code> — lift a mute\n"
-                "/mutes — list active mutes\n"
-                "/ack <code>&lt;check&gt;</code> — stop reminders for a problem\n"
                 "/help — this message",
         "bad_duration": "Cannot read <code>{text}</code> as a duration — use 30m, 2h, 1d or 1h30m.",
-        "cmd_mute": "Silence alerts for a while",
+        "failed": "That did not work, see the service log.",
+        "cmd_status": "How the host is doing",
+        "cmd_top": "What is using cpu and memory",
+        "cmd_logs": "Last errors of a container or service",
+        "cmd_history": "What has happened",
+        "cmd_check": "Run every check now",
+        "cmd_mute": "Silence alerts, or list the mutes",
         "cmd_unmute": "Lift a mute",
-        "cmd_mutes": "List active mutes",
-        "cmd_ack": "Stop reminders for a problem",
         "cmd_help": "What I can do",
     },
     "ru": {
@@ -103,17 +111,24 @@ _TEXT = {
         "mutes_head": "🔕 Активные заглушки:",
         "mutes_row": "<code>{pattern}</code> — до {until} (осталось {left})",
         "help": "<b>Dwellerd</b>\n"
-                "/mute <code>2h [шаблон]</code> — заглушить алерты\n"
+                "/status — как дела у хоста\n"
+                "/top — кто занимает CPU и память\n"
+                "/logs <code>[имя]</code> — последние ошибки контейнера или сервиса\n"
+                "/history <code>[24h]</code> — что случалось\n"
+                "/check — запустить все проверки сейчас\n"
+                "/mute <code>2h [шаблон]</code> — заглушить алерты; без параметров — список\n"
                 "/unmute <code>[шаблон]</code> — снять заглушку\n"
-                "/mutes — активные заглушки\n"
-                "/ack <code>&lt;проверка&gt;</code> — не напоминать о проблеме\n"
                 "/help — эта справка",
         "bad_duration": "Не понимаю <code>{text}</code> как длительность — "
                         "используйте 30m, 2h, 1d или 1h30m.",
-        "cmd_mute": "Заглушить алерты на время",
+        "failed": "Не получилось, подробности в логе сервиса.",
+        "cmd_status": "Как дела у хоста",
+        "cmd_top": "Кто занимает CPU и память",
+        "cmd_logs": "Последние ошибки контейнера или сервиса",
+        "cmd_history": "Что случалось",
+        "cmd_check": "Запустить все проверки сейчас",
+        "cmd_mute": "Заглушить алерты или показать заглушки",
         "cmd_unmute": "Снять заглушку",
-        "cmd_mutes": "Активные заглушки",
-        "cmd_ack": "Не напоминать о проблеме",
         "cmd_help": "Что я умею",
     },
 }
@@ -128,7 +143,7 @@ def _until(ts: float) -> str:
 class Bot:
     def __init__(
         self, notifier, storage, *, chat_id: str, admins: list[str] | None = None,
-        lang: str = "en",
+        lang: str = "en", info=None,
     ) -> None:
         self.notifier = notifier
         self.storage = storage
@@ -136,6 +151,7 @@ class Bot:
         self.admins = {str(a) for a in (admins or [])}
         self.t = _TEXT[normalize_lang(lang)]
         self.lang = normalize_lang(lang)
+        self.info = info            # HostInfo, behind /status and the like
         self.username = ""          # from getMe, once Telegram answers
 
     # ── authorisation ────────────────────────────────────────────────────
@@ -210,13 +226,8 @@ class Bot:
     async def _register_commands(self, client) -> None:
         """Fill in Telegram's `/` menu. Cosmetic, so failures are ignored."""
         t = self.t
-        commands = [
-            {"command": "mute", "description": t["cmd_mute"]},
-            {"command": "unmute", "description": t["cmd_unmute"]},
-            {"command": "mutes", "description": t["cmd_mutes"]},
-            {"command": "ack", "description": t["cmd_ack"]},
-            {"command": "help", "description": t["cmd_help"]},
-        ]
+        names = [*(_LOOK if self.info is not None else ()), "mute", "unmute", "help"]
+        commands = [{"command": n, "description": t[f"cmd_{n}"]} for n in names]
         await self.notifier.api_call("setMyCommands", {"commands": commands},
                                      client=client)
 
@@ -316,7 +327,8 @@ class Bot:
             return
         reply = await self.run_command(text)
         if reply:
-            await self.notifier.send_text(reply)
+            # An answer is worthless later, so it is not kept for retries.
+            await self.notifier.send_text(reply, keep=False)
 
     async def _own_username(self) -> str:
         if not self.username:
@@ -325,9 +337,12 @@ class Bot:
         return self.username
 
     async def run_command(self, text: str) -> str | None:
-        head, _, rest = text.partition(" ")
+        head, *tail = text.split(maxsplit=1)
+        rest = tail[0] if tail else ""
         command = head[1:].split("@", 1)[0].lower()
         args = rest.split()
+        if command in _LOOK and self.info is not None:
+            return await self._look(command, args)
         handler = {
             "mute": self._cmd_mute, "unmute": self._cmd_unmute,
             "mutes": self._cmd_mutes, "ack": self._cmd_ack,
@@ -335,13 +350,24 @@ class Bot:
         }.get(command)
         return await handler(args) if handler else None
 
+    async def _look(self, command: str, args: list[str]) -> str:
+        # Some of these take seconds; show that something is happening.
+        await self.notifier.api_call(
+            "sendChatAction", {"chat_id": self.chat_id, "action": "typing"},
+        )
+        try:
+            return await getattr(self.info, command)(args)
+        except Exception:
+            log.exception("/%s failed", command)
+            return self.t["failed"]
+
     async def _cmd_help(self, args: list[str]) -> str:
         return self.t["help"]
 
     async def _cmd_mute(self, args: list[str]) -> str:
         t = self.t
         if not args:
-            return t["mute_usage"]
+            return f"{await self._cmd_mutes(args)}\n\n{t['mute_usage']}"
         try:
             seconds = parse_duration(args[0])
         except ValueError:

@@ -33,6 +33,7 @@ from .bot import Bot
 from .checks import build_checks
 from .config import Config, parse, read_raw
 from .gate import GateState, advance, effective_level, reminder_due
+from .info import HostInfo
 from .logs import LogProcessor, build_sources
 from .notify import Alert, TelegramNotifier
 from .notify.batcher import AlertBatcher
@@ -195,6 +196,7 @@ class Daemon:
             self.bot = Bot(
                 self.notifier, self.storage, chat_id=cfg.telegram.chat_id,
                 admins=cfg.telegram.admins, lang=cfg.telegram.lang,
+                info=HostInfo(cfg, self.storage, self.checks),
             )
             tasks.append(asyncio.create_task(
                 self._supervise("telegram bot", self.bot.run), name="bot",

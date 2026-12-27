@@ -140,23 +140,35 @@ warn to crit, clears it. Recoveries and grouped messages get no buttons.
 Commands, from the configured chat:
 
 ```
-/mute 2h [pattern]    silence alerts (default: everything)
+/status               how the host is doing, and what is wrong
+/top                  what is using cpu and memory, containers included
+/logs [name]          last errors of a container, unit or log source
+/history [24h]        what has happened
+/check                run every check now
+/mute 2h [pattern]    silence alerts (default: everything); alone, list mutes
 /unmute [pattern]     lift one mute, or all
-/mutes                what is muted, and until when
-/ack <check>          same as Got it; without a name, lists what is wrong
 /help
 ```
 
 This is the only part of the daemon that listens: it long-polls Telegram's
 `getUpdates` — outbound HTTPS only, no webhook, no open port. What it can
-change is the daemon's own state (mutes, acknowledgements); it cannot run
-anything on the host.
+change is the daemon's own state (mutes, acknowledgements); on the host it
+only looks.
+
+- `/logs` offers only what the config watches, matched by name: `/logs app`.
+  Secrets are hidden the same way as in alerts, but whoever is in the chat
+  can read these logs. In a group, set `telegram.admins`.
+- `/check` shows raw readings. It neither sends alerts nor counts towards
+  `confirm`.
+- `/mutes` and `/ack <check>` still work, they are just not in the menu.
 
 - Only the configured chat is obeyed. Anything from elsewhere is ignored,
   and a button press from elsewhere is refused and logged.
 - In a **group**, anyone in it can press the buttons unless you list who
   may: `telegram.admins: [123456789]` (ids from @userinfobot).
   `config --validate` warns when a group has no list.
+- With several bots in one group, Telegram shows a bare `/status` to all of
+  them only if they are admins of the group. Otherwise add the bot's name.
 - With several bots in one group, `/mute@that_bot` reaches only that host. A
   bare `/mute` is obeyed by every bot that sees it.
 - Updates that piled up while the daemon was down are dropped at startup, so
@@ -390,6 +402,7 @@ dwellerd/
 ├── state.py          decide_transition() — the rule that keeps Telegram quiet
 ├── gate.py           confirmation, hysteresis, reminders — pure functions
 ├── bot.py            Telegram buttons and /commands: long-poll, authorise, act
+├── info.py           what /status, /top, /logs, /history and /check answer
 ├── validate.py       config linting, shared by `config --validate` and reload
 ├── duration.py       "2h" / "1h30m" for the CLI
 ├── top.py            the processes behind a cpu / memory / load / swap alert

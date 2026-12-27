@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0 — 2026-12-27
+
+- **Telegram commands to look at the host**: `/status`, `/top`, `/logs`,
+  `/history`, `/check`. They read what the config watches and change nothing.
+- `/mute` without parameters lists the mutes. `/mutes` and `/ack` keep working
+  but are no longer in the menu.
+- Answers to commands are not delivered late after a Telegram outage.
+- Fix: the cpu check could read 0% or cover the wrong period, because psutil
+  keeps the previous reading per thread.
+
 ## 1.2.0 — 2026-12-27
 
 - **No lost alerts** — what Telegram does not take is kept in the database and

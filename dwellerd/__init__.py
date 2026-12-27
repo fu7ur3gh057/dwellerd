@@ -6,4 +6,4 @@ containers), tails logs with dedup, and pushes alerts + a periodic report
 to Telegram. No web UI, no task queue, no ORM.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

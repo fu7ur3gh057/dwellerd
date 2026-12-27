@@ -86,7 +86,7 @@ class HostSection:
         L = labels(self.lang)
         warnings: list[str] = []
 
-        cpu_pct = await asyncio.to_thread(psutil.cpu_percent, None)
+        cpu_pct = await asyncio.to_thread(psutil.cpu_percent, 0.5)
         mem = psutil.virtual_memory()
         swap = psutil.swap_memory()
 

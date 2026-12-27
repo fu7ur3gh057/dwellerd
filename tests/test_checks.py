@@ -72,3 +72,35 @@ def test_parses_both_docker_json_shapes():
 def test_malformed_docker_output_is_skipped_not_fatal():
     assert _parse_json_lines('{"Names":"a"}\nnot json\n{"Names":"b"}') == \
            [{"Names": "a"}, {"Names": "b"}]
+
+
+async def test_cpu_is_always_measured_since_the_previous_check(monkeypatch):
+    # psutil keeps the previous reading per thread. Asked from a random
+    # worker it answered 0% or covered some other period.
+    import threading
+
+    import psutil
+    calls = []
+
+    def cpu_percent(interval):
+        calls.append((interval, threading.get_ident()))
+        return 50.0
+    monkeypatch.setattr(psutil, "cpu_percent", cpu_percent)
+    check, me = CpuCheck("cpu", 60, 80, 90), threading.get_ident()
+    await check.run()
+    assert calls[0] == (None, me) and calls[1][0] == 0.5     # the first has no "previous"
+    for _ in range(3):
+        check._last -= 60
+        del calls[:]
+        await check.run()
+        assert calls == [(None, me)]
+
+
+async def test_the_first_cpu_reading_is_a_real_one():
+    import subprocess
+    busy = subprocess.Popen(["sh", "-c", "while :; do :; done"])
+    try:
+        assert (await CpuCheck("cpu", 60, 80, 90).run()).metrics["value"] > 0
+    finally:
+        busy.kill()
+        busy.wait()

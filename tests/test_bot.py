@@ -41,7 +41,7 @@ class FakeApi:
             return self.script.pop(0)
         return 200, {"ok": True}
 
-    async def send_text(self, text, silent=False, reply_markup=None):
+    async def send_text(self, text, silent=False, reply_markup=None, keep=True):
         self.texts.append(text)
 
     def methods(self, name):
@@ -232,7 +232,7 @@ async def test_an_addressed_command_waits_for_our_name_to_be_known(bot, api, sto
 
 async def test_mute_command_errors_do_not_mute(bot, api, store):
     await bot.handle_update(say("/mute"))
-    assert "Usage" in api.texts[-1]
+    assert "No active mutes" in api.texts[-1] and "Usage" in api.texts[-1]
     await bot.handle_update(say("/mute 30"))
     assert "Cannot read" in api.texts[-1]
     await bot.handle_update(say("/mute <b>"))
@@ -259,6 +259,8 @@ async def test_mutes_lists_with_time_left(bot, api, store):
     store.add_mute("docker:*", time.time() + 3 * 3600)
     await bot.handle_update(say("/mutes"))
     assert "docker:*" in api.texts[-1] and "left" in api.texts[-1]
+    await bot.handle_update(say("/mute"))               # the same, in one command
+    assert "docker:*" in api.texts[-1] and len(store.active_mutes()) == 1
 
 
 async def test_ack_command(bot, api, store):
