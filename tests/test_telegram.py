@@ -1,5 +1,7 @@
 """Message rendering. These messages are the product — if the template
 breaks, the operator gets a wall of raw metrics at 3am."""
+import pytest
+
 from dwellerd.notify import Alert, TelegramNotifier
 
 
@@ -275,3 +277,22 @@ async def test_api_call_reports_status_and_swallows_network_errors(monkeypatch):
 
     monkeypatch.setattr("dwellerd.notify.telegram.httpx.AsyncClient", lambda **kw: Boom())
     assert await live().api_call("getMe", {}) == (0, {})
+
+
+@pytest.mark.parametrize("lang", ["en", "ru"])
+@pytest.mark.parametrize("kind, metrics, expected", [
+    ("cert", {"host": "a.com", "summary": "certificate expires in 5 d"}, "a.com"),
+    ("inode", {"path": "/var", "value": 93.0, "threshold": 80.0}, "93.0%"),
+    ("forecast", {"path": "/", "hours": 20.0, "per_day_gb": 3.0, "free_gb": 2.5}, "3.0"),
+])
+def test_new_kinds_have_their_own_messages(lang, kind, metrics, expected):
+    text = notifier(lang).render_alert(alert(kind + "-x", "warn", kind, "PLAIN", metrics=metrics))
+    assert expected in text and "PLAIN" not in text and kind + "-x" not in text
+
+
+def test_top_processes_are_listed_and_escaped():
+    a = alert("cpu", kind="cpu", metrics={"value": 95.0, "threshold": 90.0},
+              top=["<php> ×20 — 41%", "db — 9%"])
+    text = notifier().render_alert(a)
+    assert "Top processes:\n• &lt;php&gt; ×20 — 41%\n• db — 9%" in text
+    assert "↳ &lt;php&gt; ×20 — 41%, db — 9%" in notifier().render_group([a, alert("b")])

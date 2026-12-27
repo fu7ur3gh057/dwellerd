@@ -44,11 +44,24 @@ checks:
     - "/var"
     # - { path: "/mnt/backup", warn: 90, crit: 95 }
 
+  # Inodes of the same disks: a disk with free space but no inodes cannot
+  # create a file. `false` switches it off.
+  inodes: { warn: 80, crit: 90 }
+
+  # Warn when a disk that keeps growing will be full within this many hours.
+  # Needs 6 hours of history first. `false` switches it off.
+  disk_forecast: 48
+
   # HTTP probes. Anything other than `expect_status` — including a
   # connection failure, a timeout or a TLS error — is a crit.
   http:
     - { name: site, url: "https://example.com", expect_status: 200 }
     # - { name: api, url: "https://example.com/health", expect_status: 200, timeout: 5 }
+
+  # Certificate expiry, checked hourly for every https:// address above.
+  # `hosts` adds servers that are not probed. `certs: false` switches it off.
+  certs: { warn_days: 14, crit_days: 3 }
+  # certs: { warn_days: 14, crit_days: 3, hosts: ["mail.example.com:993"] }
 
   # systemd units. Anything but `active` is a crit; `activating` is a warn.
   systemd:
@@ -128,6 +141,14 @@ report:
   interval: 10800         # every 3 hours: "the box is still alive, here it is"
   # disks: ["/"]          # defaults to the disks watched above
   # interfaces: [eth0]    # limit the network line to these NICs
+
+
+# A dead host cannot report itself. This address is called every `interval`
+# seconds, and the service behind it (healthchecks.io, Uptime Kuma, cronitor)
+# tells you when the calls stop. Use a separate address for every host.
+# heartbeat:
+#   url: "https://hc-ping.com/your-uuid"
+#   interval: 60
 
 
 # Where the state database lives. Defaults to /var/lib/dwellerd/dwellerd.sqlite

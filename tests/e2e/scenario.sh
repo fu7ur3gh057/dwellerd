@@ -44,6 +44,11 @@ systemctl is-enabled --quiet dwellerd-update.timer
 [ "$(ps -o user= -p "$(pid)")" = dwellerd ]
 if compgen -G '/tmp/tmp.*' >/dev/null; then fail "bootstrap.sh was left in /tmp"; fi
 
+step "the dwellerd command works from anywhere"
+(cd / && dwellerd --version && dwellerd mute 1h cpu && dwellerd mutes | grep cpu)
+(cd / && dwellerd unmute && dwellerd config --validate)
+[ "$(stat -c %U /var/lib/dwellerd/dwellerd.sqlite)" = dwellerd ]
+
 step "running it again keeps the config"
 config="$(sha256sum /etc/dwellerd/config.yaml)"
 expect /src/tests/e2e/wizard.exp "${SETUP[@]}" | tee /tmp/again
@@ -59,6 +64,8 @@ wait_head "$good" 180
 [ "$(pid)" != "$old" ]
 systemctl is-active --quiet dwellerd
 grep -q "updated to ${good:0:7}" <<<"$(journalctl -u dwellerd-update --no-pager)"
+
+[ ! -e /run/dwellerd-updating ]
 
 step "a version that crashes on start is rolled back"
 sed -i 's/^    async def run(self) -> None:$/&\n        raise RuntimeError("e2e crash")/' /src/dwellerd/daemon.py
@@ -100,6 +107,7 @@ systemctl is-active --quiet dwellerd
 bash $INSTALLED/deploy/install.sh --auto-update --branch=stable
 bash $INSTALLED/deploy/uninstall.sh --purge
 [ ! -e /etc/systemd/system/dwellerd-update.timer ] && [ ! -e /var/lib/dwellerd-update ]
+[ ! -e /usr/local/bin/dwellerd ]
 if systemctl is-active --quiet dwellerd; then fail "still running"; fi
 
 printf '\n\033[32mall end-to-end scenarios passed\033[0m\n'

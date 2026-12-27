@@ -19,6 +19,9 @@ systemctl stop "$SERVICE" 2>/dev/null || true
 systemctl disable "$SERVICE" 2>/dev/null || true
 rm -f "$UNIT_PATH"
 systemctl daemon-reload
+if grep -qs 'dwellerd/deploy/install.sh' /usr/local/bin/dwellerd; then
+  rm -f /usr/local/bin/dwellerd
+fi
 echo "unit removed"
 
 if [ "$PURGE" -eq 1 ]; then

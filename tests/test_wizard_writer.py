@@ -57,7 +57,8 @@ def test_every_answer_becomes_a_check():
     names = [c.name for c in build_checks(rendered())]
     assert names == [
         "cpu", "memory", "swap", "load",
-        "disk-root", "disk-var", "http-site", "unit-nginx", "docker",
+        "disk-root", "disk-var", "inodes-root", "inodes-var", "http-site",
+        "cert-example.com", "unit-nginx", "docker",
     ]
 
 
@@ -96,3 +97,19 @@ def test_rewrite_backs_up_the_previous_config(tmp_path):
     writer.write(path, "hostname: old\n")
     backup = writer.write(path, writer.render(ANSWERS))
     assert backup is not None and "hostname: old" in backup.read_text()
+
+
+def test_the_heartbeat_address_is_written_only_when_given():
+    assert rendered().heartbeat.url == ""
+    text = writer.render({**ANSWERS, "heartbeat_url": "https://hc-ping.com/a"})
+    assert parse(yaml.safe_load(text)).heartbeat.url == "https://hc-ping.com/a"
+
+
+def test_a_new_config_is_private_and_a_replaced_one_keeps_its_group_access(tmp_path):
+    path = tmp_path / "config.yaml"
+    writer.write(path, "a: 1\n")
+    assert path.stat().st_mode & 0o777 == 0o600
+    for before, after in ((0o640, 0o640), (0o644, 0o640), (0o600, 0o600)):
+        path.chmod(before)
+        writer.write(path, "a: 2\n")
+        assert path.stat().st_mode & 0o777 == after

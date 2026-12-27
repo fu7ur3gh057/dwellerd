@@ -16,12 +16,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .checks.cert import split_host
 from .config import parse_clock
 
-_TOP = {"telegram", "hostname", "checks", "alerts", "logs", "report", "db_path"}
+_TOP = {"telegram", "hostname", "checks", "alerts", "logs", "report", "db_path",
+        "heartbeat"}
 _TELEGRAM = {"bot_token", "chat_id", "lang", "proxy", "interactive", "admins"}
 _CHECKS = {"interval", "cpu", "memory", "swap", "load", "disks", "http",
-           "systemd", "docker"}
+           "systemd", "docker", "inodes", "disk_forecast", "certs"}
+_CERTS = {"enabled", "warn_days", "crit_days", "hosts"}
+_HEARTBEAT = {"url", "interval"}
 _THRESHOLD = {"enabled", "warn", "crit"}
 _DISK = {"path", "warn", "crit"}
 _HTTP = {"name", "url", "expect_status", "timeout"}
@@ -134,6 +138,44 @@ def _regex(r: _Report, path: str, pattern) -> None:
         r.error(path, f"invalid regular expression: {e}")
 
 
+def _certs(r: _Report, value) -> None:
+    if value is None or isinstance(value, bool):
+        return
+    raw = _section(r, "checks.certs", value, _CERTS)
+    if raw is None:
+        return
+    warn = _number(r, "checks.certs.warn_days", raw.get("warn_days", 14), minimum=0)
+    crit = _number(r, "checks.certs.crit_days", raw.get("crit_days", 3), minimum=0)
+    if warn is not None and crit is not None and crit >= warn:
+        r.error("checks.certs", f"crit_days ({crit:g}) must be lower than "
+                                f"warn_days ({warn:g})")
+    hosts = raw.get("hosts")
+    if hosts is not None and not isinstance(hosts, list):
+        r.error("checks.certs.hosts", "expected a list")
+        return
+    for i, host in enumerate(hosts or []):
+        try:
+            if "/" in str(host):
+                raise ValueError(f"write only the host name, not a URL: {host!r}")
+            split_host(str(host))
+        except ValueError as e:
+            r.error(f"checks.certs.hosts[{i}]", str(e))
+
+
+def _heartbeat(r: _Report, value) -> None:
+    if value is None:
+        return
+    raw = {"url": value} if isinstance(value, str) else \
+        _section(r, "heartbeat", value, _HEARTBEAT)
+    if raw is None:
+        return
+    # The address is a secret of sorts, so the messages do not repeat it.
+    if not re.match(r"^https?://[^/\s]+", str(raw.get("url") or "")):
+        r.error("heartbeat.url", "must be an address starting with http:// or https://")
+    if "interval" in raw:
+        _number(r, "heartbeat.interval", raw["interval"], minimum=10)
+
+
 def _checks(r: _Report, raw: dict) -> None:
     if "interval" in raw:
         _number(r, "checks.interval", raw["interval"], positive=True)
@@ -145,6 +187,13 @@ def _checks(r: _Report, raw: dict) -> None:
                default_warn=50, default_crit=80)
     _threshold(r, "checks.load", raw.get("load"), percent=False,
                default_warn=2, default_crit=4)
+
+    _threshold(r, "checks.inodes", raw.get("inodes"), percent=True,
+               default_warn=80, default_crit=90)
+    forecast = raw.get("disk_forecast")
+    if forecast is not None and not isinstance(forecast, bool):
+        _number(r, "checks.disk_forecast", forecast, minimum=0)
+    _certs(r, raw.get("certs"))
 
     disks = raw.get("disks")
     if disks is not None and not isinstance(disks, list):
@@ -316,6 +365,7 @@ def validate(raw) -> list[Problem]:
         checks = _section(r, "checks", raw.get("checks"), _CHECKS)
         if checks:
             _checks(r, checks)
+        _heartbeat(r, raw.get("heartbeat"))
         alerts = _section(r, "alerts", raw.get("alerts"), _ALERTS)
         if alerts:
             _alerts(r, alerts)

@@ -198,3 +198,30 @@ def test_update_notice_rejects_an_unknown_kind(conf, sent):
     path, _ = conf
     assert run(path, "update-notice", "nope", "--old", "a", "--new", "b") == 2
     assert sent == []
+
+
+def test_test_command_admits_that_telegram_refused(tmp_path, monkeypatch, capsys):
+    async def refused(self, text, silent=False, reply_markup=None, keep=True):
+        return False
+    monkeypatch.setattr("dwellerd.notify.telegram.TelegramNotifier.send_text", refused)
+    assert run(notice_conf(tmp_path), "test") == 1
+    assert "did not accept" in capsys.readouterr().err
+
+
+def test_update_notice_leaves_an_undelivered_message_for_the_daemon(tmp_path, monkeypatch):
+    async def down(self, payload):
+        return 503, 0.0
+
+    async def no_wait(delay):
+        pass
+    monkeypatch.setattr("dwellerd.notify.telegram.TelegramNotifier._post", down)
+    monkeypatch.setattr("dwellerd.notify.telegram.asyncio.sleep", no_wait)
+    db = tmp_path / "d.sqlite"
+    p = notice_conf(tmp_path, f'db_path: "{db}"\n')
+    assert run(p, "update-notice", "updated", "--old", "aaa", "--new", "bbb") == 0
+    s = Storage(db)
+    s.connect()
+    try:
+        assert "aaa → bbb" in s.outbox_next()["text"]
+    finally:
+        s.close()

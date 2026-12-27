@@ -70,6 +70,23 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts);
 
+-- Messages Telegram did not take. Sent, in order, once it answers again.
+CREATE TABLE IF NOT EXISTS outbox (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     REAL NOT NULL,
+    text   TEXT NOT NULL,
+    silent INTEGER NOT NULL DEFAULT 0,
+    markup TEXT NOT NULL DEFAULT ''
+);
+
+-- Recent readings for checks that look at a trend (the disk forecast).
+CREATE TABLE IF NOT EXISTS samples (
+    name  TEXT NOT NULL,
+    ts    REAL NOT NULL,
+    value REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_samples_name_ts ON samples(name, ts);
+
 CREATE TABLE IF NOT EXISTS log_signatures (
     sig        TEXT PRIMARY KEY,
     source     TEXT NOT NULL,
@@ -101,6 +118,11 @@ _GATE_COLUMNS = {
     "last_alert":    "REAL",
     "acked":         "INTEGER NOT NULL DEFAULT 0",
 }
+
+
+# An outage longer than this is old news; a flood during one is capped.
+_OUTBOX_MAX_AGE = 3 * 86400
+_OUTBOX_MAX_ROWS = 200
 
 
 class Storage:
@@ -320,6 +342,55 @@ class Storage:
                 (ts, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ── outbox ───────────────────────────────────────────────────────────
+
+    def outbox_add(self, text: str, silent: bool, markup: str = "") -> None:
+        with self._lock:
+            self._c.execute(
+                "INSERT INTO outbox (ts, text, silent, markup) VALUES (?,?,?,?)",
+                (time.time(), text, int(silent), markup),
+            )
+            self._c.execute(
+                "DELETE FROM outbox WHERE ts < ? OR id <= "
+                "(SELECT MAX(id) FROM outbox) - ?",
+                (time.time() - _OUTBOX_MAX_AGE, _OUTBOX_MAX_ROWS),
+            )
+            self._c.commit()
+
+    def outbox_next(self) -> dict | None:
+        with self._lock:
+            row = self._c.execute(
+                "SELECT * FROM outbox WHERE ts >= ? ORDER BY id LIMIT 1",
+                (time.time() - _OUTBOX_MAX_AGE,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def outbox_done(self, row_id: int) -> None:
+        with self._lock:
+            self._c.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
+            self._c.commit()
+
+    # ── samples ──────────────────────────────────────────────────────────
+
+    def add_sample(
+        self, name: str, ts: float, value: float, keep_from: float,
+    ) -> list[tuple[float, float]]:
+        """Store one reading, forget those before `keep_from` (and any from
+        the future, after a clock change), return the rest oldest first."""
+        with self._lock:
+            self._c.execute(
+                "DELETE FROM samples WHERE name = ? AND (ts < ? OR ts >= ?)",
+                (name, keep_from, ts),
+            )
+            self._c.execute(
+                "INSERT INTO samples (name, ts, value) VALUES (?,?,?)", (name, ts, value),
+            )
+            rows = self._c.execute(
+                "SELECT ts, value FROM samples WHERE name = ? ORDER BY ts", (name,),
+            ).fetchall()
+            self._c.commit()
+        return [(r["ts"], r["value"]) for r in rows]
 
     # ── mutes ────────────────────────────────────────────────────────────
     # A mute is a glob over alert names ("cpu", "docker:*", "log:*", "*")

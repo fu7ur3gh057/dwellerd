@@ -2,6 +2,8 @@
 really is broken without crying wolf about what works."""
 import yaml
 
+import pytest
+
 from dwellerd.config import parse
 from dwellerd.validate import errors, validate
 
@@ -177,3 +179,27 @@ def test_a_group_chat_without_admins_gets_a_warning():
 def test_interactive_and_admins_are_known_keys():
     assert not any("unknown key" in p.message
                    for p in problems("telegram: {interactive: true, admins: []}\n"))
+
+
+@pytest.mark.parametrize("raw", [
+    {"heartbeat": "hc-ping.com/x"},
+    {"heartbeat": {}},
+    {"heartbeat": {"url": "https://x", "interval": 1}},
+    {"checks": {"certs": {"warn_days": 3, "crit_days": 14}}},
+    {"checks": {"certs": {"hosts": ["https://a.com"]}}},
+    {"checks": {"certs": {"hosts": "a.com"}}},
+    {"checks": {"disk_forecast": "soon"}},
+    {"checks": {"inodes": {"warn": 95, "crit": 90}}},
+])
+def test_mistakes_in_the_new_sections_are_errors(raw):
+    from dwellerd.validate import errors, validate
+    assert errors(validate(raw))
+
+
+def test_the_new_sections_are_known():
+    from dwellerd.validate import validate
+    raw = {"heartbeat": {"url": "https://x/y", "interval": 60},
+           "checks": {"inodes": False, "disk_forecast": False,
+                      "certs": {"warn_days": 20, "crit_days": 5, "hosts": ["a.com:993"]}}}
+    assert [p for p in validate(raw) if p.path != "telegram"] == []
+    assert not [p for p in validate({"heartbeat": "https://x"}) if p.path != "telegram"]

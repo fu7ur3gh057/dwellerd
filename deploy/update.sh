@@ -16,6 +16,9 @@ CONFIG="${DWELLERD_CONFIG:-/etc/dwellerd/config.yaml}"
 # Not /var/lib/dwellerd: that one is writable by the service user, and this
 # script runs as root.
 STATE="${DWELLERD_UPDATE_STATE:-/var/lib/dwellerd-update}"
+# While it exists the daemon does not announce its own stop and start: this
+# script reports the update. In /run, so a reboot clears it.
+FLAG="${DWELLERD_UPDATE_FLAG:-/run/dwellerd-updating}"
 HEALTH_SECONDS="${DWELLERD_HEALTH_SECONDS:-20}"
 PY="$DIR/.venv/bin/python"
 export PYTHONDONTWRITEBYTECODE=1
@@ -106,6 +109,7 @@ healthy() {
 }
 
 run_install() {
+  touch "$FLAG"
   bash "$DIR/deploy/install.sh" ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} && healthy
 }
 
@@ -147,7 +151,7 @@ main() {
   mkdir -p "$STATE" && chmod 700 "$STATE" || exit 1
   exec 9>"$STATE/lock"
   flock -n 9 || { say "another update is running"; exit 0; }
-  trap '[ -z "$STAGE" ] || rm -rf "$STAGE"' EXIT
+  trap '[ -z "$STAGE" ] || rm -rf "$STAGE"; rm -f "$FLAG"' EXIT
   rm -rf "$STATE"/stage.*
 
   # shellcheck disable=SC2012  # `stat` flags differ between systems

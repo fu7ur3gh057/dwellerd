@@ -29,6 +29,7 @@ esac''',
 }
 
 INSTALL = '''
+[ -f "$DWELLERD_UPDATE_FLAG" ] || echo "no flag" >> "$FAKE/installs"
 echo "$(cat "$(dirname "$0")/../version") $*" >> "$FAKE/installs"
 rm -f "$FAKE/crashloop"
 echo active > "$FAKE/state"; echo 100 > "$FAKE/pid"
@@ -59,7 +60,8 @@ class Host:
         self.env = {
             **os.environ, "PATH": f"{bin_}:{os.environ['PATH']}",
             "FAKE": str(self.fake), "DWELLERD_CONFIG": str(self.config),
-            "DWELLERD_UPDATE_STATE": str(self.state), "DWELLERD_HEALTH_SECONDS": "0",
+            "DWELLERD_UPDATE_STATE": str(self.state),
+            "DWELLERD_UPDATE_FLAG": str(tmp / "flag"), "DWELLERD_HEALTH_SECONDS": "0",
             "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
             **{f"GIT_{who}_{what}": "t@example.com"
                for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")},
@@ -97,6 +99,7 @@ class Host:
             ["bash", str(self.dir / "deploy/update.sh"), "--branch=stable", *args],
             env=self.env, capture_output=True, text=True, timeout=120,
         )
+        assert not (self.tmp / "flag").exists()     # never outlives the update
         return done.returncode, done.stdout + done.stderr
 
     @property

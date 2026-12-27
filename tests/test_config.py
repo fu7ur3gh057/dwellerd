@@ -16,12 +16,12 @@ def test_minimal_config_builds_checks():
     cfg = parse({"telegram": {"bot_token": "t", "chat_id": "c"}})
     assert cfg.telegram.configured
     names = [c.name for c in build_checks(cfg)]
-    assert names == ["cpu", "memory", "swap", "load", "disk-root"]
+    assert names == ["cpu", "memory", "swap", "load", "disk-root", "inodes-root"]
 
 
 def test_a_check_can_be_switched_off_with_a_bare_false():
     cfg = parse({"checks": {"cpu": False, "swap": False, "load": False}})
-    assert [c.name for c in build_checks(cfg)] == ["memory", "disk-root"]
+    assert [c.name for c in build_checks(cfg)] == ["memory", "disk-root", "inodes-root"]
 
 
 def test_explicit_null_falls_back_to_the_default():
@@ -66,3 +66,15 @@ def test_docker_check_is_built_when_enabled():
     cfg = parse({"checks": {"docker": {"enabled": True, "containers": ["api"]}}})
     docker = [c for c in build_checks(cfg) if c.kind == "docker"]
     assert len(docker) == 1 and docker[0].containers == ["api"]
+
+
+def test_new_sections_have_defaults_and_shorthands():
+    cfg = parse({})
+    assert cfg.heartbeat.url == "" and cfg.checks.disk_forecast == 48
+    assert (cfg.checks.certs.warn_days, cfg.checks.certs.crit_days) == (14, 3)
+    assert parse({"heartbeat": "https://x/y"}).heartbeat.url == "https://x/y"
+    cfg = parse({"heartbeat": {"url": "https://x", "interval": 1},
+                 "checks": {"disk_forecast": 12, "certs": {"warn_days": 30}}})
+    assert cfg.heartbeat.interval == 10        # not faster than this
+    assert cfg.checks.disk_forecast == 12 and cfg.checks.certs.warn_days == 30
+    assert parse({"checks": {"disk_forecast": True}}).checks.disk_forecast == 48

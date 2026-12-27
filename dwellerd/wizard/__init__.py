@@ -47,6 +47,7 @@ def run_wizard(target: Path) -> Path | None:
     answers.update(_docker())
     answers.update(_logs(answers))
     answers.update(_report())
+    answers.update(_heartbeat())
     answers.pop("_containers", None)   # inter-section scratch, not config
 
     section(t("sec_write"))
@@ -257,3 +258,13 @@ def _report() -> dict:
         "report_enabled": True,
         "report_interval": ask_int(t("ask_report_int"), default=10800, minimum=300),
     }
+
+
+def _heartbeat() -> dict:
+    section(t("sec_heartbeat"))
+    info(t("heartbeat_hint"))
+    while True:
+        url = ask(t("ask_heartbeat"), default="")
+        if not url or url.startswith(("http://", "https://")):
+            return {"heartbeat_url": url}
+        warn(t("heartbeat_bad"))

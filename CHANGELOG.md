@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0 — 2026-12-27
+
+- **No lost alerts** — what Telegram does not take is kept in the database and
+  delivered later, in order, marked with its time.
+- **`heartbeat:`** — an address called every minute, so an outside service can
+  tell you that the host is down. The wizard asks for it.
+- **New checks**, on by default: certificate expiry (`checks.certs`), inodes
+  (`checks.inodes`), and a warning when a disk will fill within 48 hours
+  (`checks.disk_forecast`).
+- **Top processes** in cpu, load, memory and swap alerts.
+- **One message per auto-update** instead of three.
+- **`dwellerd` command** — installed to `/usr/local/bin`.
+- Fix: a command addressed to another bot in the same group is ignored.
+- Fix: `dwellerd setup` on an installed host keeps the config readable by the
+  service.
+- Fix: `dwellerd test` and `report` no longer claim success when Telegram
+  refused the message.
+
 ## 1.1.0 — 2026-12-27
 
 ### Quieter alerts (`alerts:` section)

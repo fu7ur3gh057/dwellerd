@@ -98,6 +98,23 @@ class DockerConfig:
 
 
 @dataclass
+class CertsConfig:
+    """TLS expiry, for every https:// probe and for `hosts`."""
+    enabled: bool = True
+    warn_days: float = 14.0
+    crit_days: float = 3.0
+    hosts: list[str] = field(default_factory=list)      # "host" or "host:port"
+
+
+@dataclass
+class HeartbeatConfig:
+    """An address to call while alive. The service behind it notices when
+    the calls stop, which a dead host cannot report itself."""
+    url: str = ""
+    interval: float = 60.0
+
+
+@dataclass
 class QuietHours:
     """A daily window (local time) in which only `crit` alerts make a sound.
     Everything else is still delivered, just without a notification."""
@@ -135,7 +152,10 @@ class ChecksConfig:
         default_factory=lambda: ThresholdConfig(enabled=True, warn=2.0, crit=4.0)
     )
     disks: list[DiskConfig] = field(default_factory=lambda: [DiskConfig()])
+    inodes: ThresholdConfig = field(default_factory=ThresholdConfig)
+    disk_forecast: float = 48.0     # warn when full within this many hours (0 = off)
     http: list[HttpConfig] = field(default_factory=list)
+    certs: CertsConfig = field(default_factory=CertsConfig)
     systemd: list[str] = field(default_factory=list)
     docker: DockerConfig = field(default_factory=DockerConfig)
 
@@ -179,6 +199,7 @@ class Config:
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
     logs: LogsConfig = field(default_factory=LogsConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
+    heartbeat: HeartbeatConfig = field(default_factory=HeartbeatConfig)
     db_path: str = ""
     source_path: Path | None = None
 
@@ -244,6 +265,37 @@ def _https(raw) -> list[HttpConfig]:
                 timeout=float(_f(item, "timeout", 10.0)),
             ))
     return out
+
+
+def _certs(raw) -> CertsConfig:
+    d = CertsConfig()
+    if isinstance(raw, bool):
+        return CertsConfig(enabled=raw)
+    if not isinstance(raw, dict):
+        return d
+    return CertsConfig(
+        enabled=bool(_f(raw, "enabled", True)),
+        warn_days=float(_f(raw, "warn_days", d.warn_days)),
+        crit_days=float(_f(raw, "crit_days", d.crit_days)),
+        hosts=[str(h) for h in (_f(raw, "hosts", []) or [])],
+    )
+
+
+def _hours(raw, default: float) -> float:
+    if raw is None or raw is True:
+        return default
+    return max(0.0, float(raw))         # `false` is 0, which is off
+
+
+def _heartbeat(raw) -> HeartbeatConfig:
+    if isinstance(raw, str):            # `heartbeat: https://...` shorthand
+        return HeartbeatConfig(url=raw)
+    if not isinstance(raw, dict):
+        return HeartbeatConfig()
+    return HeartbeatConfig(
+        url=str(_f(raw, "url", "")),
+        interval=max(10.0, float(_f(raw, "interval", 60.0))),
+    )
 
 
 def _log_sources(raw) -> list[LogSourceConfig]:
@@ -338,7 +390,10 @@ def parse(raw: dict, source: Path | None = None) -> Config:
         swap=_threshold(ch.get("swap"), defaults.swap),
         load=_threshold(ch.get("load"), defaults.load),
         disks=_disks(ch.get("disks")),
+        inodes=_threshold(ch.get("inodes"), defaults.inodes),
+        disk_forecast=_hours(ch.get("disk_forecast"), defaults.disk_forecast),
         http=_https(ch.get("http")),
+        certs=_certs(ch.get("certs")),
         systemd=[str(u) for u in (_f(ch, "systemd", []) or [])],
         docker=DockerConfig(
             enabled=bool(_f(dk, "enabled", False)),
@@ -348,6 +403,7 @@ def parse(raw: dict, source: Path | None = None) -> Config:
     )
 
     cfg.alerts = _alerts(raw.get("alerts"))
+    cfg.heartbeat = _heartbeat(raw.get("heartbeat"))
 
     lg = _f(raw, "logs", {}) or {}
     cfg.logs = LogsConfig(

@@ -58,6 +58,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "sec_report": "Periodic report",
         "ask_report_yn": "Send a periodic status report?",
         "ask_report_int": "Report interval, seconds",
+        "sec_heartbeat": "If the host dies",
+        "heartbeat_hint": "A dead host cannot report itself. Create a check at "
+                          "healthchecks.io (free) and paste its ping address: it "
+                          "will tell you when this host goes silent.",
+        "ask_heartbeat": "Ping address (empty = skip)",
+        "heartbeat_bad": "The address must start with https:// or http://",
 
         "sec_write": "Writing the config",
         "written": "config written to",
@@ -124,6 +130,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "sec_report": "Периодический отчёт",
         "ask_report_yn": "Присылать периодический отчёт о состоянии?",
         "ask_report_int": "Интервал отчёта, секунд",
+        "sec_heartbeat": "Если хост умрёт",
+        "heartbeat_hint": "Мёртвый хост сам о себе не сообщит. Создайте проверку на "
+                          "healthchecks.io (бесплатно) и вставьте её адрес: сервис "
+                          "напишет вам, когда этот хост замолчит.",
+        "ask_heartbeat": "Адрес для пинга (пусто = пропустить)",
+        "heartbeat_bad": "Адрес должен начинаться с https:// или http://",
 
         "sec_write": "Запись конфига",
         "written": "конфиг записан в",

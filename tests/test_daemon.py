@@ -71,6 +71,8 @@ def no_real_checks(monkeypatch):
     """Check loops stagger their first run by up to 5s. Push that out of
     reach so a test never has a real CPU/disk check race its assertions."""
     monkeypatch.setattr("dwellerd.daemon.random.uniform", lambda a, b: 3600.0)
+    # Measuring cpu per process takes a second; tested in test_new_checks.py.
+    monkeypatch.setattr("dwellerd.daemon.top_processes", lambda kind: [f"hog — {kind}"])
 
 
 @pytest.fixture
@@ -802,3 +804,78 @@ async def test_the_bot_runs_only_when_the_notifier_is_interactive(tmp_path):
         await d._stop_tasks()
     finally:
         d.storage.close()
+
+
+# ── top processes, quiet updates, the heartbeat ping ─────────────────────
+
+
+async def test_an_alert_names_the_top_processes_and_a_recovery_does_not(daemon):
+    await step(daemon, "cpu", "crit")
+    await step(daemon, "cpu", "ok")
+    assert [a.top for a in daemon.notifier.alerts] == [["hog — cpu"], []]
+
+
+async def test_failing_to_list_processes_never_costs_the_alert(daemon, monkeypatch):
+    def boom(kind):
+        raise RuntimeError("no /proc")
+    monkeypatch.setattr("dwellerd.daemon.top_processes", boom)
+    await step(daemon, "cpu", "crit")
+    (alert,) = daemon.notifier.alerts
+    assert alert.top == []
+
+
+@pytest.mark.parametrize("age, expected", [
+    (None, ["startup", "shutdown"]),        # no update running
+    (0, []),                                # update.sh is restarting us
+    (7200, ["startup", "shutdown"]),        # a leftover file hides nothing
+])
+async def test_an_update_restarts_quietly(tmp_path, monkeypatch, age, expected):
+    import os
+    flag = tmp_path / "updating"
+    if age is not None:
+        flag.touch()
+        os.utime(flag, (time.time() - age,) * 2)
+    monkeypatch.setattr("dwellerd.daemon._UPDATE_FLAG", flag)
+    d = make(tmp_path)
+    task = asyncio.create_task(d.run())
+    await asyncio.sleep(0.2)
+    d.stop()
+    await asyncio.wait_for(task, 5)
+    assert [s[0] for s in d.notifier.sent] == expected
+
+
+async def test_the_heartbeat_address_is_called_and_survives_failures(tmp_path, monkeypatch, caplog):
+    hits, status = [], ["500 X"]
+
+    async def serve(reader, writer):
+        line = await reader.readline()
+        hits.append(line.decode())
+        writer.write(f"HTTP/1.1 {status[0]}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    d = make(tmp_path, heartbeat={"url": f"http://127.0.0.1:{port}/secret-id"})
+    d.cfg.heartbeat.interval = 0.02
+    d._start_tasks()
+    try:
+        await asyncio.sleep(0.3)
+        status[0] = "200 OK"
+        await asyncio.sleep(0.3)
+    finally:
+        await d._stop_tasks()
+        d.storage.close()
+        server.close()
+    assert len(hits) > 2 and "GET /secret-id" in hits[0]
+    ours = [r.getMessage() for r in caplog.records if r.name == "dwellerd"]
+    assert sum("ping failed" in m for m in ours) == 1       # said once, not every minute
+    assert not any("secret-id" in m for m in ours)
+
+
+async def test_no_heartbeat_and_no_ping_without_an_address(daemon):
+    daemon._start_tasks()
+    try:
+        assert "ping" not in {t.get_name() for t in daemon._tasks}
+    finally:
+        await daemon._stop_tasks()

@@ -16,6 +16,7 @@ INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR=/etc/dwellerd
 STATE_DIR=/var/lib/dwellerd
 UNIT_PATH="/etc/systemd/system/${SERVICE}.service"
+COMMAND=/usr/local/bin/dwellerd
 UPDATE_SERVICE="/etc/systemd/system/${SERVICE}-update.service"
 UPDATE_TIMER="/etc/systemd/system/${SERVICE}-update.timer"
 AS_ROOT=0
@@ -132,6 +133,23 @@ if [ "$AS_ROOT" -eq 0 ] && command -v docker >/dev/null; then
     red "docker is installed but $RUN_USER cannot reach it."
     red "Add it to the docker group and re-run:  usermod -aG docker $RUN_USER"
   fi
+fi
+
+# ── the `dwellerd` command ───────────────────────────────────────────────
+if [ ! -e "$COMMAND" ] || grep -q 'dwellerd/deploy/install.sh' "$COMMAND"; then
+  # Written aside and moved, in case someone is running it right now.
+  cat > "$COMMAND.new" <<EOF
+#!/bin/sh
+# Written by dwellerd/deploy/install.sh
+export DWELLERD_CONFIG="\${DWELLERD_CONFIG:-$CONFIG_DIR/config.yaml}"
+export PYTHONPATH="$INSTALL_DIR" PYTHONDONTWRITEBYTECODE=1
+exec "$INSTALL_DIR/.venv/bin/python" -m dwellerd "\$@"
+EOF
+  chmod 755 "$COMMAND.new"
+  mv "$COMMAND.new" "$COMMAND"
+  info "command: sudo dwellerd --help"
+else
+  info "keeping $COMMAND, it is not ours"
 fi
 
 # ── the unit ─────────────────────────────────────────────────────────────

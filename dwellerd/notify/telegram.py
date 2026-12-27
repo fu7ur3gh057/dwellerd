@@ -1,8 +1,8 @@
 """Telegram notifier — sendMessage over the Bot API, HTML parse mode.
 
-No aiogram, no polling, no commands: this daemon only ever pushes. That
-makes the whole integration one POST, which means no bot process to keep
-alive and nothing listening for input.
+No aiogram: sending is one POST. What Telegram does not take is kept in the
+database and sent later (`flush_outbox`). Listening for buttons and commands
+is `bot.py`'s job.
 
 Messages are built from per-(kind, level) templates so an alert reads like
 a sentence a human wrote, not a metrics dump. Anything without a template
@@ -11,7 +11,9 @@ falls back to the check's own `detail` line.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
 
 import httpx
 
@@ -47,6 +49,8 @@ _LABELS = {
         "update_blocked": "Update skipped, needs your attention",
         "update_rollback_failed": "Update failed and so did the rollback: "
                                   "check this host by hand",
+        "delayed": "⏱ Delivered late: Telegram was unavailable. This is from {when}.",
+        "top": "Top processes:",
         "btn_mute1": "🔕 Mute 1h",
         "btn_mute8": "🔕 Mute 8h",
         "btn_ack": "👍 Got it",
@@ -72,6 +76,8 @@ _LABELS = {
         "update_blocked": "Обновление пропущено, нужно вмешательство",
         "update_rollback_failed": "Не удалось ни обновление, ни откат: "
                                   "проверьте хост вручную",
+        "delayed": "⏱ Доставлено с опозданием: Telegram был недоступен. Сообщение от {when}.",
+        "top": "Больше всего потребляют:",
         "btn_mute1": "🔕 Тихо 1ч",
         "btn_mute8": "🔕 Тихо 8ч",
         "btn_ack": "👍 Принял",
@@ -104,6 +110,14 @@ _TITLES = {
         ("docker", "warn"): "Container degraded",
         ("docker", "crit"): "Container is down",
         ("docker", "ok"): "Container is back up",
+        ("inode", "warn"): "Inodes running low",
+        ("inode", "crit"): "Almost no inodes left",
+        ("inode", "ok"): "Inodes recovered",
+        ("forecast", "warn"): "Disk is about to fill up",
+        ("forecast", "ok"): "Disk is no longer filling up",
+        ("cert", "warn"): "Certificate expires soon",
+        ("cert", "crit"): "Certificate problem",
+        ("cert", "ok"): "Certificate is fine again",
     },
     "ru": {
         ("cpu", "warn"): "Повышенная нагрузка на CPU",
@@ -130,6 +144,14 @@ _TITLES = {
         ("docker", "warn"): "Контейнер деградировал",
         ("docker", "crit"): "Контейнер не работает",
         ("docker", "ok"): "Контейнер снова работает",
+        ("inode", "warn"): "Заканчиваются inode",
+        ("inode", "crit"): "Почти не осталось inode",
+        ("inode", "ok"): "С inode снова всё в порядке",
+        ("forecast", "warn"): "Диск скоро заполнится",
+        ("forecast", "ok"): "Диск больше не заполняется",
+        ("cert", "warn"): "Скоро истекает сертификат",
+        ("cert", "crit"): "Проблема с сертификатом",
+        ("cert", "ok"): "Сертификат снова в порядке",
     },
 }
 
@@ -145,6 +167,13 @@ _BODIES_FIRING = {
         "http": "<code>{url}</code> — <b>{summary}</b>",
         "systemd": "Unit <code>{unit}</code> state: <b>{state}</b>",
         "docker": "Container <code>{container}</code> is <b>{state}</b>.",
+        "inode": "Partition <code>{path}</code> has used <b>{value:.1f}%</b> of its "
+                 "inodes (threshold: <b>{threshold:.0f}%</b>). New files will fail "
+                 "even with free space: look for a directory full of small files.",
+        "forecast": "Partition <code>{path}</code> will be full in about "
+                    "<b>{hours:.0f} h</b> at this rate (<b>+{per_day_gb:.1f} GB</b> "
+                    "a day, free: <b>{free_gb:.1f} GB</b>).",
+        "cert": "<code>{host}</code> — <b>{summary}</b>",
     },
     "ru": {
         "cpu": "CPU загружен на <b>{value:.1f}%</b> (порог: <b>{threshold:.0f}%</b>).",
@@ -157,6 +186,13 @@ _BODIES_FIRING = {
         "http": "<code>{url}</code> — <b>{summary}</b>",
         "systemd": "Юнит <code>{unit}</code> в состоянии: <b>{state}</b>",
         "docker": "Контейнер <code>{container}</code> — <b>{state}</b>.",
+        "inode": "На разделе <code>{path}</code> занято <b>{value:.1f}%</b> inode "
+                 "(порог: <b>{threshold:.0f}%</b>). Новые файлы не создадутся, даже "
+                 "если место есть: ищите каталог с кучей мелких файлов.",
+        "forecast": "Раздел <code>{path}</code> заполнится примерно через "
+                    "<b>{hours:.0f} ч</b> (<b>+{per_day_gb:.1f} ГБ</b> в сутки, "
+                    "свободно: <b>{free_gb:.1f} ГБ</b>).",
+        "cert": "<code>{host}</code> — <b>{summary}</b>",
     },
 }
 
@@ -209,7 +245,7 @@ def trunc(s, n: int) -> str:
 class TelegramNotifier:
     def __init__(
         self, bot_token: str, chat_id: str, lang: str = "en",
-        proxy: str = "", hostname: str = "", interactive: bool = False,
+        proxy: str = "", hostname: str = "", interactive: bool = False, outbox=None,
     ) -> None:
         self.token = bot_token
         self.chat_id = chat_id
@@ -217,6 +253,7 @@ class TelegramNotifier:
         self.proxy = proxy or None
         self.hostname = hostname
         self.interactive = interactive
+        self.outbox = outbox        # a Storage, or None to drop what fails
         self.url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
 
     # ── message builders ─────────────────────────────────────────────────
@@ -252,6 +289,9 @@ class TelegramNotifier:
                 duration=fmt_duration(alert.ongoing, self.lang),
             )
             body = f"{body}\n\n{note}"
+        if alert.top:
+            lines = "\n".join(f"• {esc(trunc(line, 80))}" for line in alert.top)
+            body = f"{body}\n\n{_LABELS[self.lang]['top']}\n{lines}"
         return self._with_footer(f"{icon} <b>{esc(title)}</b>\n\n{body}")
 
     def render_group(self, alerts: list[Alert]) -> str:
@@ -277,6 +317,8 @@ class TelegramNotifier:
                 line += f"  ·  <code>{esc(trunc(alert.check, 60))}</code>"
             if detail:
                 line += f"\n{esc(detail)}"
+            if alert.top:
+                line += f"\n↳ {esc(trunc(', '.join(alert.top), _GROUP_LINE))}"
             if shown and used + len(line) > _GROUP_BUDGET:
                 break
             parts.append(line)
@@ -364,14 +406,14 @@ class TelegramNotifier:
 
     # ── sending ──────────────────────────────────────────────────────────
 
-    async def send_alert(self, alert: Alert, silent: bool = False) -> None:
-        await self.send_text(
+    async def send_alert(self, alert: Alert, silent: bool = False) -> bool:
+        return await self.send_text(
             self.render_alert(alert), silent=silent,
             reply_markup=self.alert_markup(alert),
         )
 
-    async def send_group(self, alerts: list[Alert], silent: bool = False) -> None:
-        await self.send_text(self.render_group(alerts), silent=silent)
+    async def send_group(self, alerts: list[Alert], silent: bool = False) -> bool:
+        return await self.send_text(self.render_group(alerts), silent=silent)
 
     def render_startup(self, unclean: str | None = None, last_seen_ago: float = 0.0) -> str:
         """`unclean` is None for a normal start, "reboot" or "crash" when
@@ -388,18 +430,18 @@ class TelegramNotifier:
     async def send_startup(
         self, unclean: str | None = None, last_seen_ago: float = 0.0,
         silent: bool = False,
-    ) -> None:
-        await self.send_text(
+    ) -> bool:
+        return await self.send_text(
             self.render_startup(unclean, last_seen_ago),
             # An unexpected restart is news; never swallow it.
             silent=silent and unclean is None,
         )
 
-    async def send_shutdown(self, silent: bool = False) -> None:
+    async def send_shutdown(self, silent: bool = False) -> bool:
         label = _LABELS[self.lang]["shutdown"]
-        await self.send_text(self._with_footer(f"⏹ <b>{label}</b>"), silent=silent)
+        return await self.send_text(self._with_footer(f"⏹ <b>{label}</b>"), silent=silent)
 
-    async def send_notice(self, key: str, detail: str = "", silent: bool = False) -> None:
+    async def send_notice(self, key: str, detail: str = "", silent: bool = False) -> bool:
         """A short daemon-level message: `reloaded`, `reload_failed`,
         `updated` or one of the `update_*` failures."""
         label = _LABELS[self.lang][key]
@@ -407,32 +449,49 @@ class TelegramNotifier:
         body = f"{icon} <b>{label}</b>"
         if detail:
             body += f"\n\n<pre>{esc(trunc(detail, 800))}</pre>"
-        await self.send_text(self._with_footer(body), silent=silent)
+        return await self.send_text(self._with_footer(body), silent=silent)
 
     async def send_log_first(
         self, source: str, sample: str, silent: bool = False, target_id: int = 0,
-    ) -> None:
-        await self.send_text(
+    ) -> bool:
+        return await self.send_text(
             self.render_log_first(source, sample), silent=silent,
             reply_markup=self.mute_markup(target_id),
         )
 
     async def send_log_digest(
         self, items: list[dict], period: str = "", silent: bool = False,
-    ) -> None:
-        await self.send_text(self.render_log_digest(items, period), silent=silent)
+    ) -> bool:
+        return await self.send_text(self.render_log_digest(items, period), silent=silent)
 
-    async def send_text(
-        self, text: str, silent: bool = False, reply_markup: dict | None = None,
-    ) -> None:
-        """POST one message. Retries on 429 and on transient network errors;
-        never raises — a monitoring daemon must not die because Telegram
-        had a bad minute. `silent` delivers it without a notification
-        sound (Telegram's `disable_notification`)."""
-        text = trunc(text, _MAX_LEN)
+    async def _post(self, payload: dict) -> tuple[int, float]:
+        """One sendMessage. Returns (status, seconds to wait before trying
+        again); status 0 means the network failed."""
         kwargs: dict = {"timeout": 15}
         if self.proxy:
             kwargs["proxy"] = self.proxy
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                response = await client.post(self.url, json=payload)
+        except Exception as e:
+            log.warning("telegram send failed (%s)", type(e).__name__)
+            return 0, 0.0
+        if response.status_code == 429:
+            # Telegram tells us exactly how long to wait; honour it.
+            retry_after = 5.0
+            try:
+                retry_after = float(
+                    response.json().get("parameters", {}).get("retry_after", 5)
+                )
+            except Exception:
+                pass
+            return 429, retry_after
+        if response.status_code != 200:
+            log.error("telegram send failed: %s %s",
+                      response.status_code, trunc(response.text, 300))
+        return response.status_code, 0.0
+
+    def _payload(self, text: str, silent: bool, reply_markup: dict | None) -> dict:
         payload = {
             "chat_id": self.chat_id,
             "text": text,
@@ -443,32 +502,68 @@ class TelegramNotifier:
             payload["disable_notification"] = True
         if reply_markup:
             payload["reply_markup"] = reply_markup
-        for attempt in range(3):
-            try:
-                async with httpx.AsyncClient(**kwargs) as client:
-                    response = await client.post(self.url, json=payload)
-            except Exception as e:
-                log.warning("telegram send failed (%s), attempt %d/3",
-                            type(e).__name__, attempt + 1)
-                await asyncio.sleep(2 ** attempt)
-                continue
+        return payload
 
-            if response.status_code == 200:
-                return
-            if response.status_code == 429:
-                # Telegram tells us exactly how long to wait; honour it.
-                retry_after = 5
-                try:
-                    retry_after = int(
-                        response.json().get("parameters", {}).get("retry_after", 5)
-                    )
-                except Exception:
-                    pass
-                log.warning("telegram rate-limited, retrying in %ds", retry_after)
-                await asyncio.sleep(min(retry_after, 30))
-                continue
-            # 400 = our own bad HTML or a wrong chat_id; retrying won't help.
-            log.error("telegram send failed: %s %s",
-                      response.status_code, trunc(response.text, 300))
-            return
-        log.error("telegram send gave up after 3 attempts")
+    async def send_text(
+        self, text: str, silent: bool = False, reply_markup: dict | None = None,
+        keep: bool = True,
+    ) -> bool:
+        """Send one message; True if Telegram took it. Never raises — a
+        monitoring daemon must not die because Telegram had a bad minute.
+        `silent` delivers it without a notification sound.
+
+        What cannot be delivered now goes to the outbox, if there is one,
+        and `flush_outbox` sends it later. `keep=False` is for messages that
+        are worthless when late, such as the periodic report."""
+        text = trunc(text, _MAX_LEN)
+        keep = keep and self.outbox is not None
+        if keep and await asyncio.to_thread(self.outbox.outbox_next):
+            # Others are waiting already: queue behind them, in order.
+            await self._queue(text, silent, reply_markup)
+            return False
+        payload = self._payload(text, silent, reply_markup)
+        for attempt in range(3):
+            status, wait = await self._post(payload)
+            if status == 200:
+                return True
+            if status == 400:
+                # Our own bad HTML or a wrong chat_id; retrying won't help.
+                return False
+            if status in (401, 403, 404):
+                break                   # a bad token: only a config fix helps
+            if attempt < 2:
+                await asyncio.sleep(min(wait, 30) or 2 ** attempt)
+        if keep:
+            await self._queue(text, silent, reply_markup)
+        else:
+            log.error("telegram send gave up, the message is lost")
+        return False
+
+    async def _queue(self, text: str, silent: bool, reply_markup: dict | None) -> None:
+        try:
+            await asyncio.to_thread(
+                self.outbox.outbox_add, text, silent,
+                json.dumps(reply_markup) if reply_markup else "",
+            )
+            log.warning("telegram is unavailable, message kept for later")
+        except Exception:
+            log.exception("could not keep an undelivered message")
+
+    async def flush_outbox(self) -> float:
+        """Send what is waiting, oldest first, until it is empty or Telegram
+        fails again. Returns how long Telegram asked us to wait."""
+        while self.outbox is not None:
+            row = await asyncio.to_thread(self.outbox.outbox_next)
+            if row is None:
+                break
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["ts"]))
+            note = _LABELS[self.lang]["delayed"].format(when=when)
+            status, wait = await self._post(self._payload(
+                f"{row['text']}\n\n<i>{note}</i>", bool(row["silent"]),
+                json.loads(row["markup"]) if row["markup"] else None,
+            ))
+            if status not in (200, 400):
+                return wait
+            # A 400 will never go through; it must not block the rest.
+            await asyncio.to_thread(self.outbox.outbox_done, row["id"])
+        return 0.0

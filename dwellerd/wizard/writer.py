@@ -7,6 +7,7 @@ slightly longer writer.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from pathlib import Path
@@ -134,7 +135,13 @@ def render(answers: dict) -> str:
         f"  interval: {a['report_interval']}       # seconds between status reports",
         "  # interfaces: [eth0]    # limit the network line to these NICs",
         "",
+        "# Called every minute. The service behind the address (healthchecks.io,",
+        "# Uptime Kuma, ...) tells you when the calls stop: the host is down.",
     ]
+    if a.get("heartbeat_url"):
+        lines += ["heartbeat:", f"  url: {_q(a['heartbeat_url'])}", ""]
+    else:
+        lines += ["# heartbeat:", '#   url: "https://hc-ping.com/your-uuid"', ""]
     return "\n".join(lines)
 
 
@@ -144,12 +151,20 @@ def write(path: Path, content: str) -> Path | None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = None
+    previous = None
     if path.exists():
+        previous = path.stat()
         backup = path.with_suffix(f".yaml.bak-{time.strftime('%Y%m%d-%H%M%S')}")
         shutil.copy2(path, backup)
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(content, encoding="utf-8")
     tmp.replace(path)          # atomic: no half-written config on a crash
     # The file holds a bot token: keep it off other users' eyes.
-    path.chmod(0o600)
+    # Replacing an installed config must leave it readable by the service,
+    # which reaches it through the file's group.
+    if previous is None:
+        path.chmod(0o600)
+    else:
+        os.chown(path, previous.st_uid, previous.st_gid)
+        path.chmod(previous.st_mode & 0o640)
     return backup

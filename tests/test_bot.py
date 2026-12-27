@@ -20,6 +20,7 @@ class FakeApi:
         self.calls = []             # (method, payload)
         self.texts = []             # messages the bot sent
         self.script = list(script or [])
+        self.me = (200, {"ok": True, "result": {"username": "Dweller_Bot"}})
 
     def http_client(self, timeout):
         class Ctx:
@@ -32,6 +33,8 @@ class FakeApi:
 
     async def api_call(self, method, payload, *, timeout=15, client=None):
         self.calls.append((method, payload))
+        if method == "getMe":
+            return self.me
         if method == "getUpdates":
             if not self.script:
                 await asyncio.Event().wait()        # idle, like a long poll
@@ -208,6 +211,23 @@ async def test_mute_command_default_pattern_is_everything(bot, api, store):
 async def test_mute_command_with_a_pattern_and_a_bot_suffix(bot, api, store):
     await bot.handle_update(say("/mute@dweller_bot 30m docker:*"))
     assert [m["pattern"] for m in store.active_mutes()] == ["docker:*"]
+
+
+async def test_a_command_for_another_bot_in_the_group_is_ignored(bot, api, store):
+    await bot.handle_update(say("/mute@other_bot 2h"))
+    await bot.handle_update(say("/mute@other_bot\n2h"))
+    assert store.active_mutes() == [] and api.texts == []
+
+
+async def test_an_addressed_command_waits_for_our_name_to_be_known(bot, api, store):
+    known, api.me = api.me, (0, {})
+    await bot.handle_update(say("/mute@dweller_bot 2h"))
+    assert store.active_mutes() == []
+    api.me = known
+    await bot.handle_update(say("/mute@dweller_bot 2h"))
+    await bot.handle_update(say("/mutes@DWELLER_BOT"))
+    assert len(store.active_mutes()) == 1 and len(api.texts) == 2
+    assert len(api.methods("getMe")) == 2           # asked again only until known
 
 
 async def test_mute_command_errors_do_not_mute(bot, api, store):

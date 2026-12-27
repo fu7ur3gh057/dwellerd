@@ -1,6 +1,6 @@
 # Runs deploy/remote.sh in a terminal, types the passwords, and accepts every
 # default in the setup wizard. Usage: expect wizard.exp <remote.sh arguments>
-set timeout 6
+set timeout 2
 set idle 0
 spawn bash /src/deploy/remote.sh {*}$argv
 expect {
@@ -10,7 +10,7 @@ expect {
   timeout {
     # A quiet terminal is a prompt (or pip): Enter accepts the default.
     incr idle
-    if {$idle > 60} { puts "gave up"; exit 99 }
+    if {$idle > 150} { puts "gave up"; exit 99 }
     send "\r"
     exp_continue
   }

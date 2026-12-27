@@ -24,7 +24,9 @@ import logging
 import random
 import signal
 import time
+from pathlib import Path
 
+import httpx
 import psutil
 
 from .bot import Bot
@@ -37,6 +39,7 @@ from .notify.batcher import AlertBatcher
 from .report import ReportBuilder
 from .state import decide_transition
 from .storage import Storage
+from .top import top_processes
 from .validate import errors, validate
 
 log = logging.getLogger("dwellerd")
@@ -48,6 +51,12 @@ _PRUNE_INTERVAL = 3600.0
 # How often "last seen alive" is written; bounds how stale the timestamp in
 # an "unexpected restart" notice can be.
 _HEARTBEAT_INTERVAL = 30.0
+_OUTBOX_INTERVAL = 15.0
+# deploy/update.sh keeps this file while it restarts us. It reports the
+# update itself, so "stopped" and "started" would only be noise. Ignored
+# once it is too old to belong to a running update.
+_UPDATE_FLAG = Path("/run/dwellerd-updating")
+_UPDATE_FLAG_MAX_AGE = 1800.0
 
 
 class Daemon:
@@ -55,7 +64,7 @@ class Daemon:
         self.cfg = cfg
         self.storage = Storage(cfg.db)
         self.notifier = self._make_notifier(cfg)
-        self.checks = build_checks(cfg)
+        self.checks = build_checks(cfg, self.storage)
         self.batcher = AlertBatcher(self._deliver, cfg.alerts.group_window)
         self.processor: LogProcessor | None = None
         self.report: ReportBuilder | None = None
@@ -66,8 +75,7 @@ class Daemon:
         self._reload_lock = asyncio.Lock()
         self._stop = asyncio.Event()
 
-    @staticmethod
-    def _make_notifier(cfg: Config) -> TelegramNotifier | None:
+    def _make_notifier(self, cfg: Config) -> TelegramNotifier | None:
         if cfg.telegram.configured:
             return TelegramNotifier(
                 bot_token=cfg.telegram.bot_token,
@@ -76,6 +84,7 @@ class Daemon:
                 proxy=cfg.telegram.proxy,
                 hostname=cfg.hostname,
                 interactive=cfg.telegram.interactive,
+                outbox=self.storage,
             )
         log.warning(
             "telegram is not configured — alerts will only go to the log. "
@@ -92,7 +101,7 @@ class Daemon:
         self._start_tasks()
 
         try:
-            if self.notifier is not None:
+            if self.notifier is not None and not _updating():
                 await self.notifier.send_startup(
                     unclean=unclean,
                     last_seen_ago=max(0.0, time.time() - last_seen),
@@ -105,7 +114,7 @@ class Daemon:
             # tasks on a database we are about to close.
             async with self._reload_lock:
                 await self._stop_tasks()
-            if self.notifier is not None:
+            if self.notifier is not None and not _updating():
                 await self.notifier.send_shutdown(silent=self._quiet_now())
             # Only after everything above: a crash anywhere before this line
             # leaves `run_state = running`, which is the whole point.
@@ -197,6 +206,10 @@ class Daemon:
 
         tasks.append(asyncio.create_task(self._prune_loop(), name="prune"))
         tasks.append(asyncio.create_task(self._heartbeat_loop(), name="heartbeat"))
+        if self.notifier is not None:
+            tasks.append(asyncio.create_task(self._outbox_loop(), name="outbox"))
+        if cfg.heartbeat.url:
+            tasks.append(asyncio.create_task(self._ping_loop(), name="ping"))
         self._tasks = tasks
 
     async def _stop_tasks(self) -> None:
@@ -218,7 +231,7 @@ class Daemon:
         """Swap in a configuration. Builds everything first, so a failure
         leaves the previous values untouched."""
         notifier = self._make_notifier(cfg)
-        checks = build_checks(cfg)
+        checks = build_checks(cfg, self.storage)
         batcher = AlertBatcher(self._deliver, cfg.alerts.group_window)
         self.cfg, self.notifier, self.checks, self.batcher = (
             cfg, notifier, checks, batcher,
@@ -407,6 +420,7 @@ class Daemon:
                     kind=result.kind,
                     metrics=_metrics_for(result, level),
                     ongoing=(now - since) if reminder else 0.0,
+                    top=await _top(result.kind) if level != "ok" else [],
                     target_id=(
                         await asyncio.to_thread(self.storage.target_id, name)
                         if buttons and level != "ok" else 0
@@ -481,7 +495,9 @@ class Daemon:
             try:
                 text = await self.report.build()
                 if self.notifier is not None:
-                    await self.notifier.send_text(text, silent=self._quiet_now())
+                    await self.notifier.send_text(
+                        text, silent=self._quiet_now(), keep=False,
+                    )
                 else:
                     log.info("report:\n%s", text)
             except asyncio.CancelledError:
@@ -514,6 +530,58 @@ class Daemon:
                 raise
             except Exception:
                 log.exception("heartbeat failed")
+
+
+    async def _outbox_loop(self) -> None:
+        """Deliver what Telegram did not take the first time."""
+        delay = _OUTBOX_INTERVAL
+        while True:
+            await asyncio.sleep(delay)
+            delay = _OUTBOX_INTERVAL
+            try:
+                delay = max(delay, await self.notifier.flush_outbox())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("sending kept messages failed")
+
+    async def _ping_loop(self) -> None:
+        """Tell an outside service we are alive; it raises the alarm when
+        this stops. The address is a secret, so it is never logged."""
+        hb = self.cfg.heartbeat
+        working = True
+        while True:
+            try:
+                async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+                    response = await client.get(hb.url)
+                problem = "" if response.status_code < 400 else f"status {response.status_code}"
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                problem = type(e).__name__
+            if problem and working:
+                log.warning("heartbeat ping failed: %s", problem)
+            elif not problem and not working:
+                log.info("heartbeat ping works again")
+            working = not problem
+            await asyncio.sleep(hb.interval)
+
+
+def _updating() -> bool:
+    try:
+        return time.time() - _UPDATE_FLAG.stat().st_mtime < _UPDATE_FLAG_MAX_AGE
+    except OSError:
+        return False
+
+
+async def _top(kind: str) -> list[str]:
+    """The processes behind an alert. A nicety: it may never delay the
+    alert for long, let alone lose it."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(top_processes, kind), timeout=10)
+    except Exception:
+        log.warning("could not list the top processes", exc_info=True)
+        return []
 
 
 def _metrics_for(result, level: str) -> dict:

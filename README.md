@@ -21,6 +21,9 @@ starts telling you when something is wrong.
 | **Swap** | usage crosses `warn` / `crit` (silent when there is no swap) |
 | **Load average** | per-core load crosses the threshold, so the numbers hold on any core count |
 | **Disks** | any watched mount point fills past `warn` / `crit` |
+| **Inodes** | the same disks run out of inodes, which a fill percentage does not show |
+| **Disk forecast** | a steadily growing disk will be full within 48 hours |
+| **Certificates** | one behind a watched `https://` address expires in 14 / 3 days, or is not valid |
 | **HTTP** | an endpoint returns the wrong status, times out, or refuses the connection |
 | **systemd units** | a unit is anything other than `active` |
 | **Docker containers** | a container exits, restarts, goes unhealthy, or disappears — one alert per container |
@@ -99,6 +102,8 @@ tunable in the `alerts:` section:
 - **Mute and acknowledge.** Every alert has 🔕 Mute 1h / 8h buttons, and a
   crit has 👍 Got it, which stops its reminders. The same from the CLI
   (`dwellerd mute 2h`) or chat (`/mute 2h`). See below.
+- **The culprit, in the alert.** CPU, load, memory and swap alerts name the
+  three biggest processes.
 - **Per-container docker state.** Each container has its own level, so the
   second container to die still gets its own alert.
 - **Log signatures.** Lines are normalised (numbers, UUIDs, hex, quoted
@@ -152,6 +157,8 @@ anything on the host.
 - In a **group**, anyone in it can press the buttons unless you list who
   may: `telegram.admins: [123456789]` (ids from @userinfobot).
   `config --validate` warns when a group has no list.
+- With several bots in one group, `/mute@that_bot` reaches only that host. A
+  bare `/mute` is obeyed by every bot that sees it.
 - Updates that piled up while the daemon was down are dropped at startup, so
   a button pressed yesterday is not replayed today.
 - One bot token can be polled by one process. A second one (a dev copy next
@@ -163,12 +170,12 @@ anything on the host.
 ### Muting from the shell
 
 ```bash
-sudo -u dwellerd dwellerd mute 2h              # everything, for 2 hours
-sudo -u dwellerd dwellerd mute 30m cpu         # one check
-sudo -u dwellerd dwellerd mute 1d 'docker:*'   # a glob: all containers
-sudo -u dwellerd dwellerd mute 1h 'log:*'      # new-error alerts only
-sudo -u dwellerd dwellerd mutes                # what is muted, and until when
-sudo -u dwellerd dwellerd unmute [pattern]     # lift one, or all
+sudo dwellerd mute 2h              # everything, for 2 hours
+sudo dwellerd mute 30m cpu         # one check
+sudo dwellerd mute 1d 'docker:*'   # a glob: all containers
+sudo dwellerd mute 1h 'log:*'      # new-error alerts only
+sudo dwellerd mutes                # what is muted, and until when
+sudo dwellerd unmute [pattern]     # lift one, or all
 ```
 
 Durations are `30s`, `30m`, `2h`, `1d`, `1h30m` — a bare number is refused
@@ -179,17 +186,33 @@ them alone. A muted alert is still recorded in the history; the log digest
 and the periodic report are never muted. A problem whose alert was muted
 does not send a "recovered" message later about something you never saw.
 Mutes are stored in the database, take effect on the next check, and expire
-by themselves. Run the command as the daemon's user (or root) so the
-database file keeps its owner.
+by themselves. Run the command with sudo: the config holds a bot token
+and is not readable by everyone.
 
 ### Knowing when it was not running
 
 The daemon records a heartbeat. If the previous run never said goodbye, the
 next start says so — "the host was rebooted" if the machine booted after the
 last heartbeat, "the daemon was killed or crashed" otherwise — with how long
-ago it was last seen. That message is never sent silently. It cannot tell
-you the host is dead *right now*: nothing on a dead host can, and this
-project deliberately uses no outside service.
+ago it was last seen. That message is never sent silently.
+
+To learn that a host is dead *right now*, something outside it has to notice.
+Create a check at [healthchecks.io](https://healthchecks.io) (or in your own
+Uptime Kuma), one per host, and give its address to the daemon:
+
+```yaml
+heartbeat:
+  url: "https://hc-ping.com/your-uuid"
+```
+
+The daemon calls it every minute; the service writes to you when the calls
+stop. Set its period to 1 minute and its grace time to about 5.
+
+### When Telegram is unavailable
+
+A message that cannot be delivered is kept in the database and sent, in
+order, when Telegram answers again, marked with the time it is from. Up to
+200 messages, for up to 3 days. Periodic reports are not kept.
 
 ## Configuration
 
@@ -331,7 +354,8 @@ What happens on each host:
    20 seconds.
 3. If it does not, the previous version is put back, and the bad commit is
    skipped until there is a newer one (or `sudo make update`).
-4. Telegram gets one message with the old and new commit, or the reason.
+4. Telegram gets one message with the old and new commit, or the reason. The
+   usual "stopped" and "started" are left out.
 
 It never overwrites local changes or unpushed commits in the checkout, and
 leaves a service you stopped alone. The config and the database are not part
@@ -368,11 +392,14 @@ dwellerd/
 ├── bot.py            Telegram buttons and /commands: long-poll, authorise, act
 ├── validate.py       config linting, shared by `config --validate` and reload
 ├── duration.py       "2h" / "1h30m" for the CLI
-├── storage.py        SQLite: check_state, alerts, mutes, meta, log_signatures, log_events
+├── top.py            the processes behind a cpu / memory / load / swap alert
+├── storage.py        SQLite: check_state, alerts, mutes, meta, outbox, samples, logs
 ├── i18n.py           date and duration formatting, en + ru
 ├── checks/
 │   ├── base.py       Result + the shared ok/warn/crit ladder
 │   ├── host.py       cpu, memory, swap, load, disk
+│   ├── capacity.py   inodes, disk forecast
+│   ├── cert.py       TLS certificate expiry
 │   ├── service.py    http, systemd
 │   └── docker.py     container state — one result per container
 ├── logs/

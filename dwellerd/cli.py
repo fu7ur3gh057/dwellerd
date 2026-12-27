@@ -145,7 +145,7 @@ def cmd_check(args) -> int:
                 rows.append((name, result.level, result.detail))
                 if result.level == "crit" or (result.level == "warn" and worst == "ok"):
                     worst = result.level
-        width = max(len(name) for name, _, _ in rows)
+        width = max((len(name) for name, _, _ in rows), default=0)
         for name, level, detail in rows:
             print(f"  {icons.get(level, '?')} {name.ljust(width)}  {detail}")
         return {"ok": 0, "warn": 1, "crit": 2}[worst]
@@ -171,7 +171,9 @@ def cmd_test(args) -> int:
         detail=f"RAM 87.4% >= 80%",
         metrics={"value": 87.4, "threshold": 80.0},
     )
-    asyncio.run(notifier.send_alert(alert))
+    if not asyncio.run(notifier.send_alert(alert)):
+        print("error: Telegram did not accept the message (see above)", file=sys.stderr)
+        return 1
     print(f"sent a {level} test alert to chat {cfg.telegram.chat_id}")
     return 0
 
@@ -197,7 +199,9 @@ def cmd_report(args) -> int:
             lang=cfg.telegram.lang, proxy=cfg.telegram.proxy,
             hostname=cfg.hostname,
         )
-        await notifier.send_text(text)
+        if not await notifier.send_text(text):
+            print("error: Telegram did not accept the report", file=sys.stderr)
+            return 1
         print(f"report sent to chat {cfg.telegram.chat_id}")
         return 0
 
@@ -230,6 +234,7 @@ def cmd_config(args) -> int:
           f" — {len(cfg.logs.sources)} source(s), level {cfg.logs.level}")
     print(f"report:    {'on' if cfg.report.enabled else 'off'}"
           f" every {cfg.report.interval:.0f}s")
+    print(f"heartbeat: {f'on, every {cfg.heartbeat.interval:.0f}s' if cfg.heartbeat.url else 'off'}")
     a = cfg.alerts
     quiet = "off"
     if a.quiet is not None:
@@ -335,6 +340,7 @@ def cmd_update_notice(args) -> int:
     import time
     from .logs.redact import redact_secrets
     from .notify import TelegramNotifier
+    from .storage import Storage
 
     key = "updated" if args.kind == "updated" else f"update_{args.kind}"
     # The detail can be the daemon's own journal, so treat it like any log.
@@ -350,11 +356,24 @@ def cmd_update_notice(args) -> int:
     quiet = cfg.alerts.quiet
     silent = (args.kind != "rollback_failed" and quiet is not None
               and quiet.contains(now.tm_hour * 60 + now.tm_min))
+    # With the daemon's database at hand, a message Telegram does not take
+    # now is delivered by the daemon later.
+    storage = Storage(cfg.db)
+    try:
+        storage.connect()
+    except Exception as e:
+        print(f"warning: no database, sending without a retry: {e}", file=sys.stderr)
+        storage = None
     notifier = TelegramNotifier(
         cfg.telegram.bot_token, cfg.telegram.chat_id,
         lang=cfg.telegram.lang, proxy=cfg.telegram.proxy, hostname=cfg.hostname,
+        outbox=storage,
     )
-    asyncio.run(notifier.send_notice(key, detail, silent=silent))
+    try:
+        asyncio.run(notifier.send_notice(key, detail, silent=silent))
+    finally:
+        if storage is not None:
+            storage.close()
     return 0
 
 

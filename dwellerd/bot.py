@@ -136,6 +136,7 @@ class Bot:
         self.admins = {str(a) for a in (admins or [])}
         self.t = _TEXT[normalize_lang(lang)]
         self.lang = normalize_lang(lang)
+        self.username = ""          # from getMe, once Telegram answers
 
     # ── authorisation ────────────────────────────────────────────────────
 
@@ -308,9 +309,20 @@ class Bot:
         if not self.allowed(chat_id, user_id):
             log.warning("ignored a command from user %s in chat %s", user_id, chat_id)
             return
+        addressee = text.split(maxsplit=1)[0].partition("@")[2].lower()
+        if addressee and addressee != await self._own_username():
+            # Several hosts can share a group, each with its own bot.
+            log.info("ignored a command addressed to @%s", addressee)
+            return
         reply = await self.run_command(text)
         if reply:
             await self.notifier.send_text(reply)
+
+    async def _own_username(self) -> str:
+        if not self.username:
+            _, body = await self.notifier.api_call("getMe", {})
+            self.username = str((body.get("result") or {}).get("username") or "").lower()
+        return self.username
 
     async def run_command(self, text: str) -> str | None:
         head, _, rest = text.partition(" ")
