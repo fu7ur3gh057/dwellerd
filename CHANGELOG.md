@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-27
 
 ### Quieter alerts (`alerts:` section)
 - **Confirmation** — a change of level counts only after `confirm` (default 2)
