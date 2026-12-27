@@ -65,6 +65,11 @@ wait_head "$good" 180
 systemctl is-active --quiet dwellerd
 grep -q "updated to ${good:0:7}" <<<"$(journalctl -u dwellerd-update --no-pager)"
 
+# The commit is in place before the run ends: it still has to report.
+for _ in $(seq 30); do
+  if [ "$(systemctl show -p ActiveState --value dwellerd-update)" = inactive ]; then break; fi
+  sleep 1
+done
 [ ! -e /run/dwellerd-updating ]
 
 step "a version that crashes on start is rolled back"
